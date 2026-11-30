@@ -1,0 +1,245 @@
+Parser stack usage
+
+Bound stack traversal and parser work on large, ambiguous inputs; adjust the timeout regression check.
+Source commits: 8dbeeeccea5d7bf7685ca07b7d6d9753b849f225
+
+diff --git crates/cli/src/tests/parser_test.rs crates/cli/src/tests/parser_test.rs
+index 4ec46cad..db458aff 100644
+--- crates/cli/src/tests/parser_test.rs
++++ crates/cli/src/tests/parser_test.rs
+@@ -1202,11 +1202,14 @@ fn test_parsing_with_timeout_when_error_detected() {
+         })),
+     );
+ 
+-    // The callback is called at the end of parsing, however, what we're asserting here is that
+-    // parsing ends immediately as the error is detected. This is verified by checking the offset
+-    // of the last byte processed is the length of the erroneous code we inserted, aka, 1002, or
+-    // 1000 + the length of the erroneous code.
+-    assert_eq!(offset, 1000 + erroneous_code.len());
++    // The callback runs once per fixed amount of parsing work, so what we can assert is that
++    // parsing ends within one callback interval of the error: past the erroneous code, aka
++    // 1000 + its length, but long before the infinite input would have run out.
++    let error_end = 1000 + erroneous_code.len();
++    assert!(
++        (error_end..error_end + 200).contains(&offset),
++        "parse ran to {offset}, error ends at {error_end}"
++    );
+     assert!(tree.is_none());
+ }
+ 
+diff --git lib/src/parser.c lib/src/parser.c
+index dd77e5d1..013de5b5 100644
+--- lib/src/parser.c
++++ lib/src/parser.c
+@@ -80,6 +80,13 @@ static const unsigned MAX_SUMMARY_DEPTH = 16;
+ static const unsigned MAX_COST_DIFFERENCE = 18 * ERROR_COST_PER_SKIPPED_TREE;
+ static const unsigned OP_COUNT_PER_PARSER_CALLBACK_CHECK = 100;
+ 
++// Stack nodes walked or freed that count as one parse operation. Input the
++// grammar finds ambiguous forks the stack, and walking and freeing the forks
++// -- not the parse actions -- becomes the cost of the parse. Counting that
++// work paces the progress callback by cost, so a caller that budgets
++// callbacks budgets time, the same way on every machine.
++static const unsigned STACK_WORK_PER_OPERATION = 32;
++
+ typedef struct {
+   Subtree token;
+   Subtree last_external_token;
+@@ -1575,22 +1582,21 @@ static void ts_parser__handle_error(
+ }
+ 
+ static bool ts_parser__check_progress(TSParser *self, Subtree *lookahead, const uint32_t *position, unsigned operations) {
+-  self->operation_count += operations;
+-  if (self->operation_count >= OP_COUNT_PER_PARSER_CALLBACK_CHECK) {
+-    self->operation_count = 0;
+-  }
++  self->operation_count += operations + ts_stack_take_work(self->stack, STACK_WORK_PER_OPERATION);
+   if (position != NULL) {
+     self->parse_state.current_byte_offset = *position;
+     self->parse_state.has_error = self->has_error;
+   }
+-  if (
+-    self->operation_count == 0 &&
+-    (self->parse_options.progress_callback && self->parse_options.progress_callback(&self->parse_state))
+-  ) {
+-    if (lookahead && lookahead->ptr) {
+-      ts_subtree_release(&self->tree_pool, *lookahead);
++  // One callback per OP_COUNT_PER_PARSER_CALLBACK_CHECK operations, however
++  // many arrive at once, so a callback that counts its calls counts work.
++  while (self->operation_count >= OP_COUNT_PER_PARSER_CALLBACK_CHECK) {
++    self->operation_count -= OP_COUNT_PER_PARSER_CALLBACK_CHECK;
++    if (self->parse_options.progress_callback && self->parse_options.progress_callback(&self->parse_state)) {
++      if (lookahead && lookahead->ptr) {
++        ts_subtree_release(&self->tree_pool, *lookahead);
++      }
++      return false;
+     }
+-    return false;
+   }
+   return true;
+ }
+diff --git lib/src/stack.c lib/src/stack.c
+index 91420074..e698712b 100644
+--- lib/src/stack.c
++++ lib/src/stack.c
+@@ -68,6 +68,9 @@ struct Stack {
+   StackNodeArray node_pool;
+   StackNode *base_node;
+   SubtreePool *subtree_pool;
++  // Nodes visited and freed since the parser last asked (ts_stack_take_work).
++  // Ambiguous input makes these walks, not parse actions, the cost of a parse.
++  uint32_t work;
+ };
+ 
+ typedef unsigned StackAction;
+@@ -87,38 +90,46 @@ static void stack_node_retain(StackNode *self) {
+   ts_assert(self->ref_count != 0);
+ }
+ 
+-static void stack_node_release(
++// Release a reference to a node, freeing it and every predecessor it was the
++// last reference to. Returns the number of nodes freed.
++//
++// Iterative: a node with several links (an ambiguity the parser kept alive)
++// queues the extra predecessors instead of recursing into them, so freeing a
++// long ambiguous stack cannot overflow the C stack. The queue allocates only
++// when such a node is freed.
++static uint32_t stack_node_release(
+   StackNode *self,
+   StackNodeArray *pool,
+   SubtreePool *subtree_pool
+ ) {
+-recur:
+-  ts_assert(self->ref_count != 0);
+-  self->ref_count--;
+-  if (self->ref_count > 0) return;
+-
+-  StackNode *first_predecessor = NULL;
+-  if (self->link_count > 0) {
+-    for (unsigned i = self->link_count - 1; i > 0; i--) {
+-      StackLink link = self->links[i];
+-      if (link.subtree.ptr) ts_subtree_release(subtree_pool, link.subtree);
+-      stack_node_release(link.node, pool, subtree_pool);
++  StackNodeArray pending = array_new();
++  uint32_t freed = 0;
++  for (;;) {
++    ts_assert(self->ref_count != 0);
++    self->ref_count--;
++    StackNode *next = NULL;
++    if (self->ref_count == 0) {
++      for (unsigned i = 0; i < self->link_count; i++) {
++        StackLink link = self->links[i];
++        if (link.subtree.ptr) ts_subtree_release(subtree_pool, link.subtree);
++        if (i == 0) next = link.node;
++        else array_push(&pending, link.node);
++      }
++      if (pool->size < MAX_NODE_POOL_SIZE) {
++        array_push(pool, self);
++      } else {
++        ts_free(self);
++      }
++      freed++;
+     }
+-    StackLink link = self->links[0];
+-    if (link.subtree.ptr) ts_subtree_release(subtree_pool, link.subtree);
+-    first_predecessor = self->links[0].node;
+-  }
+-
+-  if (pool->size < MAX_NODE_POOL_SIZE) {
+-    array_push(pool, self);
+-  } else {
+-    ts_free(self);
+-  }
+-
+-  if (first_predecessor) {
+-    self = first_predecessor;
+-    goto recur;
++    if (!next) {
++      if (pending.size == 0) break;
++      next = array_pop(&pending);
++    }
++    self = next;
+   }
++  array_delete(&pending);
++  return freed;
+ }
+ 
+ /// Get the number of nodes in the subtree, for the purpose of measuring
+@@ -263,7 +274,7 @@ static void stack_node_add_link(
+   if (dynamic_precedence > self->dynamic_precedence) self->dynamic_precedence = dynamic_precedence;
+ }
+ 
+-static void stack_head_delete(
++static uint32_t stack_head_delete(
+   StackHead *self,
+   StackNodeArray *pool,
+   SubtreePool *subtree_pool
+@@ -279,8 +290,9 @@ static void stack_head_delete(
+       array_delete(self->summary);
+       ts_free(self->summary);
+     }
+-    stack_node_release(self->node, pool, subtree_pool);
++    return stack_node_release(self->node, pool, subtree_pool);
+   }
++  return 0;
+ }
+ 
+ static StackVersion ts_stack__add_version(
+@@ -351,6 +363,7 @@ static StackSliceArray stack__iter(
+     for (uint32_t i = 0, size = self->iterators.size; i < size; i++) {
+       StackIterator *iterator = array_get(&self->iterators, i);
+       StackNode *node = iterator->node;
++      self->work++;
+ 
+       StackAction action = callback(payload, iterator);
+       bool should_pop = action & StackActionPop;
+@@ -668,8 +681,14 @@ bool ts_stack_has_advanced_since_error(const Stack *self, StackVersion version)
+   return false;
+ }
+ 
++uint32_t ts_stack_take_work(Stack *self, uint32_t unit) {
++  uint32_t units = self->work / unit;
++  self->work %= unit;
++  return units;
++}
++
+ void ts_stack_remove_version(Stack *self, StackVersion version) {
+-  stack_head_delete(array_get(&self->heads, version), &self->node_pool, self->subtree_pool);
++  self->work += stack_head_delete(array_get(&self->heads, version), &self->node_pool, self->subtree_pool);
+   array_erase(&self->heads, version);
+ }
+ 
+@@ -683,7 +702,7 @@ void ts_stack_renumber_version(Stack *self, StackVersion v1, StackVersion v2) {
+     source_head->summary = target_head->summary;
+     target_head->summary = NULL;
+   }
+-  stack_head_delete(target_head, &self->node_pool, self->subtree_pool);
++  self->work += stack_head_delete(target_head, &self->node_pool, self->subtree_pool);
+   *target_head = *source_head;
+   array_erase(&self->heads, v1);
+ }
+@@ -766,7 +785,7 @@ Subtree ts_stack_resume(Stack *self, StackVersion version) {
+ void ts_stack_clear(Stack *self) {
+   stack_node_retain(self->base_node);
+   for (uint32_t i = 0; i < self->heads.size; i++) {
+-    stack_head_delete(array_get(&self->heads, i), &self->node_pool, self->subtree_pool);
++    self->work += stack_head_delete(array_get(&self->heads, i), &self->node_pool, self->subtree_pool);
+   }
+   array_clear(&self->heads);
+   array_push(&self->heads, ((StackHead) {
+diff --git lib/src/stack.h lib/src/stack.h
+index a9ac8e06..98f12919 100644
+--- lib/src/stack.h
++++ lib/src/stack.h
+@@ -122,6 +122,11 @@ StackVersion ts_stack_copy_version(Stack *self, StackVersion version);
+ // Remove the given version from the stack.
+ void ts_stack_remove_version(Stack *self, StackVersion version);
+ 
++// The stack nodes visited and freed since the last call, in whole units of
++// `unit` nodes; the remainder carries over. The parser counts these units
++// toward the operations its progress callback is paced by.
++uint32_t ts_stack_take_work(Stack *self, uint32_t unit);
++
+ void ts_stack_clear(Stack *self);
+ 
+ bool ts_stack_print_dot_graph(Stack *self, const TSLanguage *language, FILE *f);

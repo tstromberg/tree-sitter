@@ -1,0 +1,619 @@
+Capture predicates
+
+Add C and Rust capture predicates to reject matches during query execution, with regression tests.
+Source commits: 6e41dd9075712903c5a7dc3c5198aab73463e81b
+
+diff --git crates/cli/src/tests/query_test.rs crates/cli/src/tests/query_test.rs
+index 917cca6e..69e5df21 100644
+--- crates/cli/src/tests/query_test.rs
++++ crates/cli/src/tests/query_test.rs
+@@ -6869,3 +6869,159 @@ fn test_last_child_anchor_looks_past_hidden_node() {
+         assert_query_matches(&language, &query, source, &[(0, vec![("last", "int y;")])]);
+     });
+ }
++
++/// Compare complete capture sequences, including order, against the unfiltered
++/// native matcher. Predicate pruning must preserve optional/repeated captures,
++/// anchors, alternatives, negative/any predicates, and capture comparisons.
++#[test]
++fn ast_early_predicates_preserve_structural_match_semantics() {
++    use streaming_iterator::StreamingIterator;
++    let lang = get_language("javascript");
++    let mut parser = tree_sitter::Parser::new();
++    parser.set_language(&lang).unwrap();
++    let patterns = [
++        "(identifier) @x",
++        "(program (expression_statement (identifier) @x)) @root",
++        "(program (expression_statement (identifier) @x) (expression_statement (identifier) @y)) @root",
++        "(program . (expression_statement (identifier) @x) (expression_statement)* .) @root",
++        "(program (expression_statement)* (expression_statement (identifier) @x) .) @root",
++        "(program (expression_statement (identifier) @x)+) @root",
++        "(program (expression_statement (identifier) @x)*) @root",
++        "(program (expression_statement (identifier) @x)? (expression_statement (identifier) @y)) @root",
++        "(program (expression_statement (identifier) @x) (expression_statement (identifier) @x)) @root",
++        "(program [(expression_statement (identifier) @x) (expression_statement (number))]+) @root",
++        "(_ (expression_statement (identifier) @x) (expression_statement (identifier) @y)) @root",
++        "(program (expression_statement (identifier) @x) . (expression_statement (identifier) @y)) @root",
++        "(program (expression_statement (identifier) @x) (expression_statement (identifier) @y)*) @root",
++    ];
++    let predicates = [
++        "(#eq? @x \"a\")",
++        "(#not-eq? @x \"a\")",
++        "(#match? @x \"^[ab]$\")",
++        "(#not-match? @x \"^b$\")",
++        "(#any-eq? @x \"a\")",
++        "(#any-not-eq? @x \"a\")",
++        "(#any-match? @x \"^a$\")",
++        "(#any-not-match? @x \"^a$\")",
++        "(#any-of? @x \"a\" \"b\")",
++        "(#not-any-of? @x \"b\" \"c\")",
++    ];
++    let mut queries = Vec::new();
++    for pattern in patterns {
++        for predicate in predicates {
++            let text = format!("({pattern} {predicate})");
++            queries.push((tree_sitter::Query::new(&lang, &text).unwrap(), text));
++        }
++        if pattern.contains("@y") {
++            let text = format!("({pattern} (#eq? @x @y) (#eq? @y \"a\"))");
++            queries.push((tree_sitter::Query::new(&lang, &text).unwrap(), text));
++        }
++    }
++    for len in 0..=5u32 {
++        for mut code in 0..3usize.pow(len) {
++            let mut src = String::new();
++            for _ in 0..len {
++                src.push_str(["a;", "b;", "c;"][code % 3]);
++                code /= 3;
++            }
++            let tree = parser.parse(&src, None).unwrap();
++            for (query, text) in &queries {
++                let collect = |early: bool| {
++                    let mut cursor = tree_sitter::QueryCursor::new();
++                    cursor.set_match_limit(65536);
++                    let mut filter = |pattern, capture, node: tree_sitter::Node<'_>| {
++                        query.capture_satisfies_text_predicates(
++                            pattern,
++                            capture,
++                            node,
++                            src.as_bytes(),
++                        )
++                    };
++                    let options = if early {
++                        tree_sitter::QueryCursorOptions::new().capture_predicate(&mut filter)
++                    } else {
++                        tree_sitter::QueryCursorOptions::new()
++                    };
++                    let mut matches = cursor.matches_with_options(
++                        query,
++                        tree.root_node(),
++                        src.as_bytes(),
++                        options,
++                    );
++                    let mut found = Vec::new();
++                    while let Some(m) = matches.next() {
++                        found.push((
++                            m.pattern_index,
++                            m.captures()
++                                .iter()
++                                .map(|c| (c.index, c.node.byte_range()))
++                                .collect::<Vec<_>>(),
++                        ));
++                    }
++                    found
++                };
++                assert_eq!(collect(true), collect(false), "{text} on {src:?}");
++            }
++        }
++    }
++}
++
++#[test]
++fn capture_predicate_waits_for_complete_matches() {
++    use streaming_iterator::StreamingIterator;
++    let language = get_language("javascript");
++    let mut parser = tree_sitter::Parser::new();
++    parser.set_language(&language).unwrap();
++    let source = b"a + b;";
++    let tree = parser.parse(source, None).unwrap();
++    let query =
++        tree_sitter::Query::new(&language, "(binary_expression left: (_) @a right: (_) @b)")
++            .unwrap();
++    let mut cursor = tree_sitter::QueryCursor::new();
++    let mut reject_b = |_: usize, capture: u32, _: tree_sitter::Node<'_>| {
++        query.capture_names()[capture as usize] != "b"
++    };
++    let options = tree_sitter::QueryCursorOptions::new().capture_predicate(&mut reject_b);
++    let mut captures =
++        cursor.captures_with_options(&query, tree.root_node(), source.as_slice(), options);
++    assert!(
++        captures.next().is_none(),
++        "must not yield @a before @b rejects the match"
++    );
++}
++
++#[test]
++fn test_query_deep_clone_preserves_predicates_after_original_drop() {
++    let language = get_language("javascript");
++    let query = Query::new(
++        &language,
++        r#"
++        ((identifier) @name
++          (#match? @name "^foo$")
++          (#set! role "function")
++          (#is? local)
++          (#custom! @name "value"))
++        ((identifier) @other (#eq? @other "bar"))
++    "#,
++    )
++    .unwrap();
++    let mut clone = query.deep_clone();
++    assert_eq!(clone.capture_names(), query.capture_names());
++    assert_eq!(clone.capture_quantifiers(0), query.capture_quantifiers(0));
++    assert_eq!(clone.property_settings(0), query.property_settings(0));
++    assert_eq!(clone.property_predicates(0), query.property_predicates(0));
++    assert_eq!(clone.general_predicates(0), query.general_predicates(0));
++    clone.disable_pattern(1);
++    drop(query);
++    let source = "foo; bar; baz;";
++    let mut parser = Parser::new();
++    parser.set_language(&language).unwrap();
++    let tree = parser.parse(source, None).unwrap();
++    let mut cursor = QueryCursor::new();
++    let matches = collect_matches(
++        cursor.matches(&clone, tree.root_node(), source.as_bytes()),
++        &clone,
++        source,
++    );
++    assert_eq!(matches, &[(0, vec![("name", "foo")])]);
++}
+diff --git lib/binding_rust/bindings.rs lib/binding_rust/bindings.rs
+index be40da01..c7b58b05 100644
+--- lib/binding_rust/bindings.rs
++++ lib/binding_rust/bindings.rs
+@@ -190,6 +190,21 @@ pub struct TSLanguageMetadata {
+     pub minor_version: u8,
+     pub patch_version: u8,
+ }
++pub type TSQueryCapturePredicate = ::core::option::Option<
++    unsafe extern "C" fn(
++        payload: *mut ::core::ffi::c_void,
++        pattern_index: u32,
++        capture_id: u32,
++        node: TSNode,
++    ) -> bool,
++>;
++unsafe extern "C" {
++    pub fn ts_query_cursor_set_capture_predicate(
++        cursor: *mut TSQueryCursor,
++        payload: *mut ::core::ffi::c_void,
++        predicate: TSQueryCapturePredicate,
++    );
++}
+ unsafe extern "C" {
+     #[doc = " Create a new parser."]
+     pub fn ts_parser_new() -> *mut TSParser;
+@@ -704,7 +719,10 @@ unsafe extern "C" {
+     pub fn ts_query_cursor_max_states_per_group(self_: *const TSQueryCursor) -> u32;
+     pub fn ts_query_cursor_set_max_states_per_group(self_: *mut TSQueryCursor, limit: u32);
+     #[doc = " Whether a state of the given pattern was abandoned during the last execution."]
+-    pub fn ts_query_cursor_pattern_exceeded(self_: *const TSQueryCursor, pattern_index: u32) -> bool;
++    pub fn ts_query_cursor_pattern_exceeded(
++        self_: *const TSQueryCursor,
++        pattern_index: u32,
++    ) -> bool;
+ }
+ unsafe extern "C" {
+     #[doc = " Set the range of bytes in which the query will be executed.\n\n The query cursor will return matches that intersect with the given byte range.\n This means that a match may be returned even if some of its captures fall\n outside the specified range, as long as at least part of the match\n overlaps with the range.\n\n For example, if a query pattern matches a node that spans a larger area\n than the specified range, but part of that node intersects with the range,\n the entire match will be returned.\n\n NOTE: An `end_byte` of zero is interpreted as `UINT32_MAX`, making the range\n unbounded.\n\n This will return `false` if the start byte is greater than the end byte, otherwise\n it will return `true`."]
+diff --git lib/binding_rust/lib.rs lib/binding_rust/lib.rs
+index 806910f2..c4debea5 100644
+--- lib/binding_rust/lib.rs
++++ lib/binding_rust/lib.rs
+@@ -253,9 +253,12 @@ impl<'a> ParseOptions<'a> {
+     }
+ }
+ 
++pub type QueryCapturePredicate<'a> = &'a mut dyn FnMut(usize, u32, Node<'_>) -> bool;
++
+ #[derive(Default)]
+ pub struct QueryCursorOptions<'a> {
+     pub progress_callback: Option<QueryProgressCallback<'a>>,
++    pub capture_predicate: Option<QueryCapturePredicate<'a>>,
+ }
+ 
+ impl<'a> QueryCursorOptions<'a> {
+@@ -273,6 +276,18 @@ impl<'a> QueryCursorOptions<'a> {
+         self
+     }
+ 
++    /// Prune a partial match when a captured node fails a necessary condition.
++    /// The callback must not reject captures that a complete match could accept.
++    /// Quantified and capture-to-capture predicates require special care.
++    #[must_use]
++    pub fn capture_predicate<F: FnMut(usize, u32, Node<'_>) -> bool>(
++        mut self,
++        callback: &'a mut F,
++    ) -> Self {
++        self.capture_predicate = Some(callback);
++        self
++    }
++
+     /// Create a new `QueryCursorOptions` with a shorter lifetime, borrowing from this one.
+     ///
+     /// This is useful when you need to reuse query cursor options multiple times, e.g., calling
+@@ -280,6 +295,10 @@ impl<'a> QueryCursorOptions<'a> {
+     #[must_use]
+     pub fn reborrow(&mut self) -> QueryCursorOptions {
+         QueryCursorOptions {
++            capture_predicate: match &mut self.capture_predicate {
++                Some(cb) => Some(*cb),
++                None => None,
++            },
+             progress_callback: match &mut self.progress_callback {
+                 Some(cb) => Some(*cb),
+                 None => None,
+@@ -290,6 +309,7 @@ impl<'a> QueryCursorOptions<'a> {
+ 
+ struct QueryCursorOptionsDrop<'options>(
+     *mut ffi::TSQueryCursorOptions,
++    *mut c_void,
+     PhantomData<QueryProgressCallback<'options>>,
+ );
+ 
+@@ -301,6 +321,9 @@ impl Drop for QueryCursorOptionsDrop<'_> {
+                     (*self.0).payload.cast::<QueryProgressCallback>(),
+                 ));
+             }
++            if !self.1.is_null() {
++                drop(Box::from_raw(self.1.cast::<QueryCapturePredicate>()));
++            }
+             drop(Box::from_raw(self.0));
+         }
+     }
+@@ -384,21 +407,21 @@ pub struct QueryCursor {
+ }
+ 
+ /// A key-value pair associated with a particular pattern in a [`Query`].
+-#[derive(Debug, PartialEq, Eq)]
++#[derive(Debug, PartialEq, Eq, Clone)]
+ pub struct QueryProperty {
+     pub key: Box<str>,
+     pub value: Option<Box<str>>,
+     pub capture_id: Option<usize>,
+ }
+ 
+-#[derive(Debug, PartialEq, Eq)]
++#[derive(Debug, PartialEq, Eq, Clone)]
+ pub enum QueryPredicateArg {
+     Capture(u32),
+     String(Box<str>),
+ }
+ 
+ /// A key-value pair associated with a particular pattern in a [`Query`].
+-#[derive(Debug, PartialEq, Eq)]
++#[derive(Debug, PartialEq, Eq, Clone)]
+ pub struct QueryPredicate {
+     pub operator: Box<str>,
+     pub args: Box<[QueryPredicateArg]>,
+@@ -492,7 +515,7 @@ pub enum QueryErrorKind {
+     Language,
+ }
+ 
+-#[derive(Debug)]
++#[derive(Debug, Clone)]
+ /// The first item is the capture index
+ /// The next is capture specific, depending on what item is expected
+ /// The first bool is if the capture is positive
+@@ -3009,6 +3032,40 @@ impl Query {
+         }
+     }
+ 
++    /// Check only necessary string predicates on an exactly-once capture.
++    /// Other predicates still require the complete match. In particular, never
++    /// prune a quantified capture: that can change which repetition is longest.
++    #[must_use]
++    pub fn capture_satisfies_text_predicates(
++        &self,
++        pattern: usize,
++        capture: u32,
++        node: Node<'_>,
++        source: &[u8],
++    ) -> bool {
++        if self.capture_quantifiers[pattern].get(capture as usize) != Some(&CaptureQuantifier::One)
++        {
++            return true;
++        }
++        let Some(text) = source.get(node.byte_range()) else {
++            return true;
++        };
++        self.text_predicates[pattern]
++            .iter()
++            .all(|predicate| match predicate {
++                TextPredicateCapture::EqString(i, value, positive, true) if *i == capture => {
++                    (text == value.as_bytes()) == *positive
++                }
++                TextPredicateCapture::MatchString(i, regex, positive, true) if *i == capture => {
++                    regex.is_match(text) == *positive
++                }
++                TextPredicateCapture::AnyString(i, values, positive) if *i == capture => {
++                    values.iter().any(|value| text == value.as_bytes()) == *positive
++                }
++                _ => true,
++            })
++    }
++
+     /// Disable a certain pattern within a query.
+     ///
+     /// This prevents the pattern from matching, and also avoids any resource
+@@ -3027,12 +3084,32 @@ impl Query {
+     #[doc(alias = "ts_query_copy")]
+     #[must_use]
+     pub fn deep_clone(&self) -> Self {
+-        let ptr = unsafe { ffi::ts_query_copy(self.ptr.as_ptr()) };
+-        // SAFETY: from_raw_parts re-derives all Rust-side fields from the C
+-        // object. The source string is only used for predicate error row
+-        // numbers. Since this is a copy of an already-valid query, it cannot
+-        // return an error.
+-        unsafe { Self::from_raw_parts(ptr, "").unwrap_unchecked() }
++        // Clone the already compiled predicates instead of parsing them again
++        // and recompiling every regex for each file-specific query copy.
++        let mut result = Self {
++            ptr: unsafe { NonNull::new_unchecked(ffi::ts_query_copy(self.ptr.as_ptr())) },
++            capture_names: Box::default(),
++            capture_quantifiers: self.capture_quantifiers.clone(),
++            text_predicates: self.text_predicates.clone(),
++            property_settings: self.property_settings.clone(),
++            property_predicates: self.property_predicates.clone(),
++            general_predicates: self.general_predicates.clone(),
++        };
++        // Names borrow the native query's storage. Rebind them to the copy so
++        // dropping the original cannot leave the copy with dangling names.
++        result.capture_names = (0..self.capture_names.len() as u32)
++            .map(|i| unsafe {
++                let mut length = 0u32;
++                let name = ffi::ts_query_capture_name_for_id(
++                    result.ptr.as_ptr(),
++                    i,
++                    core::ptr::addr_of_mut!(length),
++                )
++                .cast::<u8>();
++                str::from_utf8_unchecked(slice::from_raw_parts(name, length as usize))
++            })
++            .collect();
++        result
+     }
+ 
+     /// Check if a given pattern within a query has a single root node.
+@@ -3261,15 +3338,35 @@ impl QueryCursor {
+             }
+         }
+ 
+-        let query_options = options.progress_callback.map(|cb| {
+-            QueryCursorOptionsDrop(
+-                Box::into_raw(Box::new(ffi::TSQueryCursorOptions {
+-                    payload: Box::into_raw(Box::new(cb)).cast::<c_void>(),
+-                    progress_callback: Some(progress),
+-                })),
+-                PhantomData,
+-            )
+-        });
++        unsafe extern "C" fn capture_predicate(
++            payload: *mut c_void,
++            pattern: u32,
++            capture: u32,
++            node: ffi::TSNode,
++        ) -> bool {
++            unsafe {
++                let callback = &mut *payload.cast::<QueryCapturePredicate>();
++                callback(pattern as usize, capture, Node(node, PhantomData))
++            }
++        }
++        let query_options =
++            if options.progress_callback.is_some() || options.capture_predicate.is_some() {
++                let has_progress = options.progress_callback.is_some();
++                Some(QueryCursorOptionsDrop(
++                    Box::into_raw(Box::new(ffi::TSQueryCursorOptions {
++                        payload: options.progress_callback.map_or(ptr::null_mut(), |cb| {
++                            Box::into_raw(Box::new(cb)).cast::<c_void>()
++                        }),
++                        progress_callback: if has_progress { Some(progress) } else { None },
++                    })),
++                    options.capture_predicate.map_or(ptr::null_mut(), |cb| {
++                        Box::into_raw(Box::new(cb)).cast::<c_void>()
++                    }),
++                    PhantomData,
++                ))
++            } else {
++                None
++            };
+ 
+         let ptr = self.ptr.as_ptr();
+         unsafe {
+@@ -3279,6 +3376,16 @@ impl QueryCursor {
+                 node.0,
+                 query_options.as_ref().map_or(ptr::null_mut(), |q| q.0),
+             );
++            let capture_payload = query_options.as_ref().map_or(ptr::null_mut(), |q| q.1);
++            ffi::ts_query_cursor_set_capture_predicate(
++                ptr,
++                capture_payload,
++                if capture_payload.is_null() {
++                    None
++                } else {
++                    Some(capture_predicate)
++                },
++            );
+         }
+         QueryMatches {
+             ptr,
+@@ -3356,15 +3463,35 @@ impl QueryCursor {
+             }
+         }
+ 
+-        let query_options = options.progress_callback.map(|cb| {
+-            QueryCursorOptionsDrop(
+-                Box::into_raw(Box::new(ffi::TSQueryCursorOptions {
+-                    payload: Box::into_raw(Box::new(cb)).cast::<c_void>(),
+-                    progress_callback: Some(progress),
+-                })),
+-                PhantomData,
+-            )
+-        });
++        unsafe extern "C" fn capture_predicate(
++            payload: *mut c_void,
++            pattern: u32,
++            capture: u32,
++            node: ffi::TSNode,
++        ) -> bool {
++            unsafe {
++                let callback = &mut *payload.cast::<QueryCapturePredicate>();
++                callback(pattern as usize, capture, Node(node, PhantomData))
++            }
++        }
++        let query_options =
++            if options.progress_callback.is_some() || options.capture_predicate.is_some() {
++                let has_progress = options.progress_callback.is_some();
++                Some(QueryCursorOptionsDrop(
++                    Box::into_raw(Box::new(ffi::TSQueryCursorOptions {
++                        payload: options.progress_callback.map_or(ptr::null_mut(), |cb| {
++                            Box::into_raw(Box::new(cb)).cast::<c_void>()
++                        }),
++                        progress_callback: if has_progress { Some(progress) } else { None },
++                    })),
++                    options.capture_predicate.map_or(ptr::null_mut(), |cb| {
++                        Box::into_raw(Box::new(cb)).cast::<c_void>()
++                    }),
++                    PhantomData,
++                ))
++            } else {
++                None
++            };
+ 
+         let ptr = self.ptr.as_ptr();
+         unsafe {
+@@ -3374,6 +3501,16 @@ impl QueryCursor {
+                 node.0,
+                 query_options.as_ref().map_or(ptr::null_mut(), |q| q.0),
+             );
++            let capture_payload = query_options.as_ref().map_or(ptr::null_mut(), |q| q.1);
++            ffi::ts_query_cursor_set_capture_predicate(
++                ptr,
++                capture_payload,
++                if capture_payload.is_null() {
++                    None
++                } else {
++                    Some(capture_predicate)
++                },
++            );
+         }
+         QueryCaptures {
+             ptr,
+diff --git lib/include/tree_sitter/api.h lib/include/tree_sitter/api.h
+index d36fce82..9ffc803a 100644
+--- lib/include/tree_sitter/api.h
++++ lib/include/tree_sitter/api.h
+@@ -1105,6 +1105,16 @@ void ts_query_cursor_exec_with_options(
+   const TSQueryCursorOptions *query_options
+ );
+ 
++/**
++ * Install an optional necessary condition on captured nodes for the current
++ * execution. Returning false discards that partial match. This is a pruning
++ * hint, not a replacement for checking predicates on complete matches.
++ * Call after exec; the next exec clears it. The payload must remain valid
++ * until iteration ends. Kept separate to preserve TSQueryCursorOptions' ABI.
++ */
++typedef bool (*TSQueryCapturePredicate)(void *payload, uint32_t pattern_index, uint32_t capture_id, TSNode node);
++void ts_query_cursor_set_capture_predicate(TSQueryCursor *self, void *payload, TSQueryCapturePredicate predicate);
++
+ /**
+  * Manage the maximum number of in-progress matches allowed by this query
+  * cursor.
+diff --git lib/src/query.c lib/src/query.c
+index aa7cd4b7..2f402c2a 100644
+--- lib/src/query.c
++++ lib/src/query.c
+@@ -344,6 +344,8 @@ struct TSQueryCursor {
+   uint32_t next_state_id;
+   uint32_t next_finished_state_id;
+   const TSQueryCursorOptions *query_options;
++  void *capture_payload;
++  TSQueryCapturePredicate capture_predicate;
+   TSQueryCursorState query_state;
+   unsigned work_count;
+   bool on_visible_node;
+@@ -3566,6 +3568,8 @@ void ts_query_cursor_exec(
+   array_clear(&self->exceeded_patterns);
+   self->work_count = 0;
+   self->query_options = NULL;
++  self->capture_payload = NULL;
++  self->capture_predicate = NULL;
+   self->query_state = (TSQueryCursorState) {0};
+ }
+ 
+@@ -3584,6 +3588,13 @@ void ts_query_cursor_exec_with_options(
+   }
+ }
+ 
++void ts_query_cursor_set_capture_predicate(
++  TSQueryCursor *self, void *payload, TSQueryCapturePredicate predicate
++) {
++  self->capture_payload = payload;
++  self->capture_predicate = predicate;
++}
++
+ bool ts_query_cursor_set_byte_range(
+   TSQueryCursor *self,
+   uint32_t start_byte,
+@@ -3690,12 +3701,16 @@ static bool ts_query_cursor__first_in_progress_capture(
+       (node_start_byte == *byte_offset && state->pattern_index < *pattern_index)
+     ) {
+       QueryStep *step = array_get(&self->query->steps, state->step_index);
++      // A caller's capture predicate can reject a later step even when the
++      // structural query considers it guaranteed. Wait for a complete match.
++      bool guaranteed = step->root_pattern_guaranteed &&
++        !self->capture_predicate;
+       if (is_definite) {
+         // We're being a bit conservative here by asserting that the following step
+         // is not immediate, because this capture might end up being discarded if the
+         // following symbol in the tree isn't the required symbol for this step.
+-        *is_definite = step->root_pattern_guaranteed && !step->is_immediate;
+-      } else if (step->root_pattern_guaranteed) {
++        *is_definite = guaranteed && !step->is_immediate;
++      } else if (guaranteed) {
+         continue;
+       }
+ 
+@@ -4362,6 +4377,23 @@ static inline bool ts_query_cursor__advance(
+             }
+           }
+ 
++          // A captured step always preserves a possible later-sibling
++          // alternative. Reject an impossible capture before allocating and
++          // copying that state: the sibling alternative is all that would
++          // survive rejection anyway. The ordinary immediate/last-child
++          // rules above still decide whether a later sibling is admissible.
++          if (node_does_match && self->capture_predicate) {
++            for (unsigned k = 0; k < MAX_STEP_CAPTURE_COUNT && step->capture_ids[k] != NONE; k++) {
++              if (!self->capture_predicate(
++                self->capture_payload, state->pattern_index,
++                step->capture_ids[k], node
++              )) {
++                node_does_match = false;
++                break;
++              }
++            }
++          }
++
+           // Remove states immediately if it is ever clear that they cannot match.
+           if (!node_does_match) {
+             if (!later_sibling_can_match) {
+@@ -4430,7 +4462,7 @@ static inline bool ts_query_cursor__advance(
+           }
+ 
+           // If the current node is captured in this pattern, add it to the capture list.
+-          if (step->capture_ids[0] != NONE) {
++          if (!state->dead && step->capture_ids[0] != NONE) {
+             ts_query_cursor__capture(self, state, step, node);
+           }
+ 

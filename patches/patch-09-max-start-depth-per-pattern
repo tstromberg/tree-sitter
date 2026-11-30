@@ -1,0 +1,88 @@
+Per-pattern start depth under a shared symbol
+
+Judge each pattern's start depth by its own first step when several patterns
+share a node symbol in the pattern map. The symbol loop in
+`ts_query_cursor__advance` computed `start_depth` once, from the first
+matching pattern's step, and reused it for every later pattern with that
+symbol. A wildcard-rooted pattern whose first child is concrete
+(`(_ (call_expression ...))`) is started at that child, one level below its
+root, so it shares `call_expression` entries with patterns rooted at
+`call_expression`. At the cursor's start node, the child-started entry's
+`depth - 1` wraps, and with any `max_start_depth` set every rooted pattern
+behind it under that symbol was refused there: running
+`(_ (call_expression function: (import))) (call_expression function:
+(member_expression))` from the outer call of `import("x").then(f)` with
+`max_start_depth` 0, 1 or 5 found nothing; without a limit it found the
+match. With a regression test.
+Source commits: none yet (fork working tree, 2026-11-07)
+
+diff --git crates/cli/src/tests/query_test.rs crates/cli/src/tests/query_test.rs
+index 2dcebaed..f94ec86a 100644
+--- crates/cli/src/tests/query_test.rs
++++ crates/cli/src/tests/query_test.rs
+@@ -5989,6 +5989,47 @@ fn test_query_max_start_depth_more() {
+     });
+ }
+ 
++#[test]
++fn test_query_max_start_depth_patterns_sharing_a_symbol() {
++    // `(_ (call_expression ...))` is started at its first child, one level
++    // below its root, so it shares the `call_expression` pattern-map entries
++    // with a pattern rooted at `call_expression`. Each pattern's start depth
++    // must be its own: at the cursor's start node the child-started pattern
++    // cannot begin, but the rooted one must.
++    allocations::record(|| {
++        let language = get_language("javascript");
++        let source = "import(\"x\").then(f);";
++        let mut parser = Parser::new();
++        parser.set_language(&language).unwrap();
++        let tree = parser.parse(source, None).unwrap();
++        let query = Query::new(
++            &language,
++            r"
++            (_ (call_expression function: (import)) @inner) @parent
++            (call_expression function: (member_expression)) @outer
++            ",
++        )
++        .unwrap();
++        let outer = tree
++            .root_node()
++            .named_child(0)
++            .and_then(|statement| statement.named_child(0))
++            .unwrap();
++        assert_eq!(outer.kind(), "call_expression");
++
++        let mut cursor = QueryCursor::new();
++        for depth in [0, 1, 5] {
++            cursor.set_max_start_depth(Some(depth));
++            let matches = cursor.matches(&query, outer, source.as_bytes());
++            let found = collect_matches(matches, &query, source);
++            assert!(
++                found.contains(&(1, vec![("outer", "import(\"x\").then(f)")])),
++                "max_start_depth {depth}: {found:?}"
++            );
++        }
++    });
++}
++
+ #[test]
+ fn test_grammar_with_aliased_literal_query() {
+     // module.exports = grammar({
+diff --git lib/src/query.c lib/src/query.c
+index ef9b0660..fb261a90 100644
+--- lib/src/query.c
++++ lib/src/query.c
+@@ -4515,8 +4515,12 @@ static inline bool ts_query_cursor__advance(
+           PatternEntry *pattern = array_get(&self->query->pattern_map, i);
+ 
+           QueryStep *step = array_get(&self->query->steps, pattern->step_index);
+-          uint32_t start_depth = self->depth - step->depth;
+           do {
++            // Patterns sharing this symbol can begin at different depths (a
++            // pattern started at its first child begins one level up), so
++            // each pattern's start depth is its own.
++            uint32_t start_depth = self->depth - step->depth;
++
+             // If this node matches the first step of the pattern, then add a new
+             // state at the start of this pattern.
+             if (

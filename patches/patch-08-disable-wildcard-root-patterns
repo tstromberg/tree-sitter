@@ -1,0 +1,92 @@
+Disabling wildcard-rooted patterns
+
+Keep the query's wildcard-root count in step with the pattern map when a
+pattern is disabled, with a regression test. `ts_query_disable_pattern`
+erased the pattern's map entries but left `wildcard_root_pattern_count`
+unchanged, so disabling wildcard-rooted patterns until the map held fewer
+entries than that count made the symbol search and the wildcard loop read
+past the end of the map (`ts_query__pattern_map_search` assertion).
+Source commits: none yet (fork working tree, 2026-11-07)
+
+diff --git crates/cli/src/tests/query_test.rs crates/cli/src/tests/query_test.rs
+index e04ebdb9..2dcebaed 100644
+--- crates/cli/src/tests/query_test.rs
++++ crates/cli/src/tests/query_test.rs
+@@ -4714,6 +4714,60 @@ fn test_query_disable_pattern() {
+     });
+ }
+ 
++#[test]
++fn test_query_disable_wildcard_root_patterns() {
++    allocations::record(|| {
++        let language = get_language("javascript");
++        let source = "a + b;";
++        let mut parser = Parser::new();
++        parser.set_language(&language).unwrap();
++        let tree = parser.parse(source, None).unwrap();
++        let new_query = || {
++            Query::new(
++                &language,
++                r#"
++                    ((_) @first (#eq? @first "b"))
++                    ((_) @second (#eq? @second "a"))
++                    (identifier) @id
++                "#,
++            )
++            .unwrap()
++        };
++        let mut cursor = QueryCursor::new();
++
++        // One wildcard-rooted pattern disabled: the other still runs at every
++        // node, and the symbol-indexed pattern is still found.
++        let mut query = new_query();
++        query.disable_pattern(0);
++        assert_eq!(
++            collect_matches(
++                cursor.matches(&query, tree.root_node(), source.as_bytes()),
++                &query,
++                source
++            ),
++            &[
++                (1, vec![("second", "a")]),
++                (2, vec![("id", "a")]),
++                (2, vec![("id", "b")]),
++            ],
++        );
++
++        // Both disabled: the map holds fewer entries than there were
++        // wildcard-rooted patterns, and the search must stay inside it.
++        let mut query = new_query();
++        query.disable_pattern(0);
++        query.disable_pattern(1);
++        assert_eq!(
++            collect_matches(
++                cursor.matches(&query, tree.root_node(), source.as_bytes()),
++                &query,
++                source
++            ),
++            &[(2, vec![("id", "a")]), (2, vec![("id", "b")])],
++        );
++    });
++}
++
+ #[test]
+ fn test_query_deep_clone() {
+     allocations::record(|| {
+diff --git lib/src/query.c lib/src/query.c
+index 57f0e2c8..ef9b0660 100644
+--- lib/src/query.c
++++ lib/src/query.c
+@@ -3527,6 +3527,12 @@ void ts_query_disable_pattern(
+   for (unsigned i = 0; i < self->pattern_map.size; i++) {
+     PatternEntry *pattern = array_get(&self->pattern_map, i);
+     if (pattern->pattern_index == pattern_index) {
++      // Wildcard-rooted entries lead the map, and the symbol search starts
++      // past them. Keep their count in step with the entries, or the search
++      // and the wildcard loop run past the end of a shrunken map.
++      if (i < self->wildcard_root_pattern_count) {
++        self->wildcard_root_pattern_count--;
++      }
+       array_erase(&self->pattern_map, i);
+       i--;
+     }

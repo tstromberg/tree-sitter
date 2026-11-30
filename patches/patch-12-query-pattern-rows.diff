@@ -1,0 +1,66 @@
+diff --git a/lib/binding_rust/lib.rs b/lib/binding_rust/lib.rs
+index 91874720..d3918e41 100644
+--- a/lib/binding_rust/lib.rs
++++ b/lib/binding_rust/lib.rs
+@@ -2752,6 +2752,17 @@ impl Query {
+             })
+             .collect::<Vec<_>>();
+ 
++        // Each pattern's row only labels its errors. Counted on from the last
++        // pattern's (patterns start in source order), not from the start of
++        // `source` for every pattern: that is quadratic, and a combined query
++        // of thousands of patterns spent most of its construction there.
++        let mut row = 0usize;
++        let mut row_offset = 0usize;
++        // Each distinct `#match?` regex, compiled once: predicate strings are
++        // interned, and a combined query repeats the same regex across many
++        // patterns. A cloned `Regex` shares its compiled program.
++        let mut regexes: Vec<Option<regex::bytes::Regex>> = vec![None; string_count as usize];
++
+         // Build a vector of predicates for each pattern.
+         for i in 0..pattern_count {
+             let predicate_steps = unsafe {
+@@ -2769,11 +2780,16 @@ impl Query {
+             };
+ 
+             let byte_offset = unsafe { ffi::ts_query_start_byte_for_pattern(ptr.0, i as u32) };
+-            let row = source
+-                .char_indices()
+-                .take_while(|(i, _)| *i < byte_offset as usize)
+-                .filter(|(_, c)| *c == '\n')
++            let byte_offset = (byte_offset as usize).min(source.len());
++            if byte_offset < row_offset {
++                row = 0;
++                row_offset = 0;
++            }
++            row += source.as_bytes()[row_offset..byte_offset]
++                .iter()
++                .filter(|&&b| b == b'\n')
+                 .count();
++            row_offset = byte_offset;
+ 
+             use ffi::TSQueryPredicateStepType as T;
+             const TYPE_DONE: T = ffi::TSQueryPredicateStepTypeDone;
+@@ -2882,11 +2898,19 @@ impl Query {
+                             _ => unreachable!(),
+                         };
+                         let regex = &string_values[p[2].value_id as usize];
++                        let compiled = match &regexes[p[2].value_id as usize] {
++                            Some(compiled) => compiled.clone(),
++                            None => {
++                                let compiled = regex::bytes::Regex::new(regex).map_err(|_| {
++                                    predicate_error(row, format!("Invalid regex '{regex}'"))
++                                })?;
++                                regexes[p[2].value_id as usize] = Some(compiled.clone());
++                                compiled
++                            }
++                        };
+                         text_predicates.push(TextPredicateCapture::MatchString(
+                             p[1].value_id,
+-                            regex::bytes::Regex::new(regex).map_err(|_| {
+-                                predicate_error(row, format!("Invalid regex '{regex}'"))
+-                            })?,
++                            compiled,
+                             is_positive,
+                             match_all,
+                         ));

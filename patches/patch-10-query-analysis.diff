@@ -1,0 +1,323 @@
+diff --git a/crates/cli/src/tests/query_test.rs b/crates/cli/src/tests/query_test.rs
+index f94ec86a..2d574f43 100644
+--- a/crates/cli/src/tests/query_test.rs
++++ b/crates/cli/src/tests/query_test.rs
+@@ -7194,3 +7194,45 @@ fn test_query_whole_subtree_ranges_exclude_zero_width_nodes_at_end() {
+         }
+     }
+ }
++
++#[test]
++fn test_query_with_saved_analysis() {
++    let language = get_language("javascript");
++    let source = r"
++        (call_expression function: (identifier) @fn arguments: (arguments (string) @arg))
++        ((comment)* @doc . (function_declaration name: (identifier) @name))
++        (_ (identifier) @id)
++    ";
++    let analyzed = Query::new(&language, source).unwrap();
++    let analysis = analyzed.analysis();
++    assert!(!analysis.is_empty());
++
++    let restored = Query::with_analysis(&language, source, &analysis).unwrap();
++    assert_eq!(restored.analysis(), analysis);
++    for pattern in 0..analyzed.pattern_count() {
++        assert_eq!(
++            restored.is_pattern_rooted(pattern),
++            analyzed.is_pattern_rooted(pattern)
++        );
++        assert_eq!(
++            restored.is_pattern_non_local(pattern),
++            analyzed.is_pattern_non_local(pattern)
++        );
++        for offset in
++            analyzed.start_byte_for_pattern(pattern)..analyzed.end_byte_for_pattern(pattern)
++        {
++            assert_eq!(
++                restored.is_pattern_guaranteed_at_step(offset),
++                analyzed.is_pattern_guaranteed_at_step(offset),
++                "pattern {pattern}, offset {offset}"
++            );
++        }
++    }
++
++    // An analysis that does not fit the query is ignored, never trusted.
++    let other = Query::new(&language, "(identifier) @id").unwrap().analysis();
++    for unfit in [&other[..], &analysis[..analysis.len() - 1], &[0xff; 24][..]] {
++        let fallback = Query::with_analysis(&language, source, unfit).unwrap();
++        assert_eq!(fallback.analysis(), analysis);
++    }
++}
+diff --git a/lib/binding_rust/bindings.rs b/lib/binding_rust/bindings.rs
+index c7b58b05..40b56bf5 100644
+--- a/lib/binding_rust/bindings.rs
++++ b/lib/binding_rust/bindings.rs
+@@ -607,6 +607,22 @@ unsafe extern "C" {
+         error_type: *mut TSQueryError,
+     ) -> *mut TSQuery;
+ }
++unsafe extern "C" {
++    #[doc = " Create a query as [`ts_query_new`] does, reusing the pattern analysis that\n [`ts_query_analysis`] wrote for an earlier query of the same language and\n source. Analysis is most of the cost of creating a query, and its result\n depends only on those two.\n\n Analysis that this query's patterns could not have produced is ignored and\n computed afresh, so a stale or damaged buffer costs time, not correctness.\n A buffer written for a different source that happens to have the same shape\n is not detected: the caller must key what it stores by language and source."]
++    pub fn ts_query_new_with_analysis(
++        language: *const TSLanguage,
++        source: *const ::core::ffi::c_char,
++        source_len: u32,
++        analysis: *const u8,
++        analysis_len: u32,
++        error_offset: *mut u32,
++        error_type: *mut TSQueryError,
++    ) -> *mut TSQuery;
++}
++unsafe extern "C" {
++    #[doc = " Write the query's pattern analysis to `buffer`, for a later\n [`ts_query_new_with_analysis`], and return its length in bytes. Nothing is\n written when the analysis does not fit in `capacity`; call with a capacity\n of zero to learn the length. The bytes are in host byte order."]
++    pub fn ts_query_analysis(self_: *const TSQuery, buffer: *mut u8, capacity: u32) -> u32;
++}
+ unsafe extern "C" {
+     #[doc = " Delete a query, freeing all of the memory that it used."]
+     pub fn ts_query_delete(self_: *mut TSQuery);
+diff --git a/lib/binding_rust/lib.rs b/lib/binding_rust/lib.rs
+index f3ec41b3..4b5c7767 100644
+--- a/lib/binding_rust/lib.rs
++++ b/lib/binding_rust/lib.rs
+@@ -2540,26 +2540,63 @@ impl Query {
+     /// on syntax nodes parsed with that language. References to Queries can be
+     /// shared between multiple threads.
+     pub fn new(language: &Language, source: &str) -> Result<Self, QueryError> {
+-        let ptr = Self::new_raw(language, source)?;
++        Self::with_analysis(language, source, &[])
++    }
++
++    /// Create a query as [`new`](Query::new) does, reusing the pattern analysis
++    /// [`analysis`](Query::analysis) returned for an earlier query of the same
++    /// language and source. Analysis is most of the cost of creating a query.
++    ///
++    /// Analysis this query's patterns could not have produced is ignored and
++    /// computed afresh. Analysis of a different source with the same shape is
++    /// not detected: key what you store by language and source.
++    pub fn with_analysis(
++        language: &Language,
++        source: &str,
++        analysis: &[u8],
++    ) -> Result<Self, QueryError> {
++        let ptr = Self::compile(language, source, analysis)?;
+         unsafe { Self::from_raw_parts(ptr, source) }
+     }
+ 
++    /// The query's pattern analysis, for a later
++    /// [`with_analysis`](Query::with_analysis). Valid for this language and
++    /// source on this machine.
++    #[must_use]
++    pub fn analysis(&self) -> Vec<u8> {
++        let ptr = self.ptr.as_ptr();
++        let len = unsafe { ffi::ts_query_analysis(ptr, core::ptr::null_mut(), 0) };
++        let mut analysis = vec![0u8; len as usize];
++        unsafe { ffi::ts_query_analysis(ptr, analysis.as_mut_ptr(), len) };
++        analysis
++    }
++
+     /// Constructs a raw [`TSQuery`](ffi::TSQuery) pointer without performing extra checks specific
+     /// to the rust bindings, such as predicate validation. A [`Query`] object can be
+     /// constructed from the returned pointer using [`from_raw_parts`](Query::from_raw_parts).
+     /// The caller is responsible for ensuring that the returned pointer is eventually freed by
+     /// calling [`ts_query_delete`](ffi::ts_query_delete).
+     pub fn new_raw(language: &Language, source: &str) -> Result<*mut ffi::TSQuery, QueryError> {
++        Self::compile(language, source, &[])
++    }
++
++    fn compile(
++        language: &Language,
++        source: &str,
++        analysis: &[u8],
++    ) -> Result<*mut ffi::TSQuery, QueryError> {
+         let mut error_offset = 0u32;
+         let mut error_type: ffi::TSQueryError = 0;
+         let bytes = source.as_bytes();
+ 
+         // Compile the query.
+         let ptr = unsafe {
+-            ffi::ts_query_new(
++            ffi::ts_query_new_with_analysis(
+                 language.0,
+                 bytes.as_ptr().cast::<c_char>(),
+                 bytes.len() as u32,
++                analysis.as_ptr(),
++                analysis.len() as u32,
+                 core::ptr::addr_of_mut!(error_offset),
+                 core::ptr::addr_of_mut!(error_type),
+             )
+diff --git a/lib/include/tree_sitter/api.h b/lib/include/tree_sitter/api.h
+index c8f0516a..60b6f9b7 100644
+--- a/lib/include/tree_sitter/api.h
++++ b/lib/include/tree_sitter/api.h
+@@ -935,6 +935,35 @@ TSQuery *ts_query_new(
+   TSQueryError *error_type
+ );
+ 
++/**
++ * Create a query as [`ts_query_new`] does, reusing the pattern analysis that
++ * [`ts_query_analysis`] wrote for an earlier query of the same language and
++ * source. Analysis is most of the cost of creating a query, and its result
++ * depends only on those two.
++ *
++ * Analysis that this query's patterns could not have produced is ignored and
++ * computed afresh, so a stale or damaged buffer costs time, not correctness.
++ * A buffer written for a different source that happens to have the same shape
++ * is not detected: the caller must key what it stores by language and source.
++ */
++TSQuery *ts_query_new_with_analysis(
++  const TSLanguage *language,
++  const char *source,
++  uint32_t source_len,
++  const uint8_t *analysis,
++  uint32_t analysis_len,
++  uint32_t *error_offset,
++  TSQueryError *error_type
++);
++
++/**
++ * Write the query's pattern analysis to `buffer`, for a later
++ * [`ts_query_new_with_analysis`], and return its length in bytes. Nothing is
++ * written when the analysis does not fit in `capacity`; call with a capacity
++ * of zero to learn the length. The bytes are in host byte order.
++ */
++uint32_t ts_query_analysis(const TSQuery *self, uint8_t *buffer, uint32_t capacity);
++
+ /**
+  * Delete a query, freeing all of the memory that it used.
+  */
+diff --git a/lib/src/query.c b/lib/src/query.c
+index a445fca1..6d653312 100644
+--- a/lib/src/query.c
++++ b/lib/src/query.c
+@@ -3139,12 +3139,119 @@ static TSQueryError ts_query__parse_pattern(
+   return 0;
+ }
+ 
++// What `ts_query__analyze_patterns` concludes about a query, as
++// `ts_query_analysis` writes it: this header, one byte of flags per step, one
++// byte per pattern, then the repeat symbols with rootless patterns. In host
++// byte order: it is a cache of work done on this machine, not an interchange
++// format.
++typedef struct {
++  uint32_t magic;
++  uint32_t state_count;
++  uint32_t symbol_count;
++  uint32_t step_count;
++  uint32_t pattern_count;
++  uint32_t repeat_symbol_count;
++} QueryAnalysisHeader;
++
++#define QUERY_ANALYSIS_MAGIC 0x31415154u // "TQA1"
++#define STEP_CONTAINS_CAPTURES 1u
++#define STEP_ROOT_PATTERN_GUARANTEED 2u
++#define STEP_PARENT_PATTERN_GUARANTEED 4u
++
++uint32_t ts_query_analysis(const TSQuery *self, uint8_t *buffer, uint32_t capacity) {
++  QueryAnalysisHeader header = {
++    .magic = QUERY_ANALYSIS_MAGIC,
++    .state_count = self->language->state_count,
++    .symbol_count = self->language->symbol_count,
++    .step_count = self->steps.size,
++    .pattern_count = self->patterns.size,
++    .repeat_symbol_count = self->repeat_symbols_with_rootless_patterns.size,
++  };
++  uint64_t length = sizeof(header) + (uint64_t)header.step_count + header.pattern_count +
++    (uint64_t)header.repeat_symbol_count * sizeof(TSSymbol);
++  if (length > UINT32_MAX) return 0;
++  if (length > capacity) return (uint32_t)length;
++
++  memcpy(buffer, &header, sizeof(header));
++  uint8_t *out = buffer + sizeof(header);
++  for (unsigned i = 0; i < self->steps.size; i++) {
++    const QueryStep *step = array_get(&self->steps, i);
++    *out++ = (uint8_t)(
++      (step->contains_captures ? STEP_CONTAINS_CAPTURES : 0) |
++      (step->root_pattern_guaranteed ? STEP_ROOT_PATTERN_GUARANTEED : 0) |
++      (step->parent_pattern_guaranteed ? STEP_PARENT_PATTERN_GUARANTEED : 0)
++    );
++  }
++  for (unsigned i = 0; i < self->patterns.size; i++) {
++    *out++ = array_get(&self->patterns, i)->is_non_local;
++  }
++  if (header.repeat_symbol_count > 0) {
++    memcpy(
++      out,
++      self->repeat_symbols_with_rootless_patterns.contents,
++      header.repeat_symbol_count * sizeof(TSSymbol)
++    );
++  }
++  return (uint32_t)length;
++}
++
++// Take the place of `ts_query__analyze_patterns` with the analysis of an
++// earlier query of this language and source. Returns false, changing nothing,
++// when the analysis is not one this query's steps and patterns could have
++// produced.
++static bool ts_query__apply_analysis(TSQuery *self, const uint8_t *analysis, uint32_t length) {
++  QueryAnalysisHeader header;
++  if (!analysis || length < sizeof(header)) return false;
++  memcpy(&header, analysis, sizeof(header));
++  if (
++    header.magic != QUERY_ANALYSIS_MAGIC ||
++    header.state_count != self->language->state_count ||
++    header.symbol_count != self->language->symbol_count ||
++    header.step_count != self->steps.size ||
++    header.pattern_count != self->patterns.size ||
++    length != sizeof(header) + (uint64_t)header.step_count + header.pattern_count +
++      (uint64_t)header.repeat_symbol_count * sizeof(TSSymbol)
++  ) return false;
++
++  const uint8_t *in = analysis + sizeof(header);
++  for (unsigned i = 0; i < self->steps.size; i++) {
++    QueryStep *step = array_get(&self->steps, i);
++    uint8_t flags = *in++;
++    step->contains_captures = (flags & STEP_CONTAINS_CAPTURES) != 0;
++    step->root_pattern_guaranteed = (flags & STEP_ROOT_PATTERN_GUARANTEED) != 0;
++    step->parent_pattern_guaranteed = (flags & STEP_PARENT_PATTERN_GUARANTEED) != 0;
++  }
++  for (unsigned i = 0; i < self->patterns.size; i++) {
++    array_get(&self->patterns, i)->is_non_local = *in++ != 0;
++  }
++  for (uint32_t i = 0; i < header.repeat_symbol_count; i++) {
++    TSSymbol symbol;
++    memcpy(&symbol, in + i * sizeof(TSSymbol), sizeof(TSSymbol));
++    array_push(&self->repeat_symbols_with_rootless_patterns, symbol);
++  }
++  return true;
++}
++
+ TSQuery *ts_query_new(
+   const TSLanguage *language,
+   const char *source,
+   uint32_t source_len,
+   uint32_t *error_offset,
+   TSQueryError *error_type
++) {
++  return ts_query_new_with_analysis(
++    language, source, source_len, NULL, 0, error_offset, error_type
++  );
++}
++
++TSQuery *ts_query_new_with_analysis(
++  const TSLanguage *language,
++  const char *source,
++  uint32_t source_len,
++  const uint8_t *analysis,
++  uint32_t analysis_len,
++  uint32_t *error_offset,
++  TSQueryError *error_type
+ ) {
+   if (
+     !language ||
+@@ -3315,7 +3422,10 @@ TSQuery *ts_query_new(
+     ts_query__dump_steps(self, "post-parse");
+   #endif
+ 
+-  if (!ts_query__analyze_patterns(self, error_offset)) {
++  if (
++    !ts_query__apply_analysis(self, analysis, analysis_len) &&
++    !ts_query__analyze_patterns(self, error_offset)
++  ) {
+     *error_type = TSQueryErrorStructure;
+     ts_query_delete(self);
+     return NULL;

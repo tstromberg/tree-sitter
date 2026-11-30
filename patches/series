@@ -1,0 +1,9 @@
+patch-01-portable-endian
+patch-02-query-state-limits
+patch-03-parser-stack-usage
+patch-04-ambiguous-parse
+patch-05-capture-predicates
+patch-06-query-analysis-cache
+patch-07-query-matching-performance
+patch-08-disable-wildcard-root-patterns
+patch-09-max-start-depth-per-pattern

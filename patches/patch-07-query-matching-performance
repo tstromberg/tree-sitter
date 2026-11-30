@@ -1,0 +1,830 @@
+Query matching and pruning
+
+Add match-aware predicates, per-cursor pattern disabling and limit stopping, and optimize query state pruning, with regression tests.
+Source commits: 6e408e998ed932af0a3f088de8652a4e15aa4605, b6a85b1062dac229f8008613d5017edeadbcfa97
+
+diff --git crates/cli/src/tests/query_test.rs crates/cli/src/tests/query_test.rs
+index 69e5df21..e04ebdb9 100644
+--- crates/cli/src/tests/query_test.rs
++++ crates/cli/src/tests/query_test.rs
+@@ -7025,3 +7025,77 @@ fn test_query_deep_clone_preserves_predicates_after_original_drop() {
+     );
+     assert_eq!(matches, &[(0, vec![("name", "foo")])]);
+ }
++
++#[test]
++fn test_query_whole_subtree_ranges_exclude_zero_width_nodes_at_end() {
++    let language = get_language("javascript");
++    let query = Query::new(&language, "(_) @node (MISSING) @missing").unwrap();
++    let mut parser = Parser::new();
++    parser.set_language(&language).unwrap();
++    for source in [
++        "",
++        "foo(1",
++        "if (x { f(); }",
++        "let a = f(x);\nlet b = g(y);\n",
++    ] {
++        let tree = parser.parse(source, None).unwrap();
++        let mut roots = vec![tree.root_node()];
++        let mut index = 0;
++        while index < roots.len() {
++            let node = roots[index];
++            let mut cursor = node.walk();
++            roots.extend(node.children(&mut cursor));
++            index += 1;
++        }
++        for root in roots {
++            let collect = |cursor: &mut QueryCursor| {
++                let mut captures = Vec::new();
++                let mut matches = cursor.matches(&query, root, source.as_bytes());
++                while let Some(m) = matches.next() {
++                    for capture in m.captures() {
++                        captures.push((
++                            m.pattern_index,
++                            capture.index,
++                            capture.node.start_byte(),
++                            capture.node.end_byte(),
++                            capture.node.start_position(),
++                        ));
++                    }
++                }
++                captures
++            };
++            let unbounded = collect(&mut QueryCursor::new());
++            let mut cursor = QueryCursor::new();
++            cursor.set_byte_range(root.start_byte()..root.end_byte());
++            let expected: Vec<_> = unbounded
++                .iter()
++                .copied()
++                .filter(|capture| {
++                    // The API treats an end byte of zero as unbounded.
++                    root.end_byte() == 0 || capture.2 < root.end_byte()
++                })
++                .collect();
++            assert_eq!(
++                collect(&mut cursor),
++                expected,
++                "byte range: {source:?} / {root:?}"
++            );
++
++            let mut cursor = QueryCursor::new();
++            cursor.set_point_range(root.start_position()..root.end_position());
++            let expected: Vec<_> = unbounded
++                .iter()
++                .copied()
++                .filter(|capture| {
++                    // The point-range API has the same zero-end convention.
++                    root.end_position() == Point::new(0, 0) || capture.4 < root.end_position()
++                })
++                .collect();
++            assert_eq!(
++                collect(&mut cursor),
++                expected,
++                "point range: {source:?} / {root:?}"
++            );
++        }
++    }
++}
+diff --git lib/binding_rust/ffi.rs lib/binding_rust/ffi.rs
+index 62874884..9e2ff23a 100644
+--- lib/binding_rust/ffi.rs
++++ lib/binding_rust/ffi.rs
+@@ -9,6 +9,26 @@ include!(concat!(env!("OUT_DIR"), "/bindings.rs"));
+ #[cfg(not(feature = "bindgen"))]
+ include!("./bindings.rs");
+ 
++#[cfg(not(feature = "bindgen"))]
++unsafe extern "C" {
++    pub fn ts_query_cursor_set_stop_on_pattern_limit(cursor: *mut TSQueryCursor, enabled: bool);
++    pub fn ts_query_cursor_disable_pattern(cursor: *mut TSQueryCursor, pattern_index: u32);
++    pub fn ts_query_cursor_set_capture_match_predicate(
++        cursor: *mut TSQueryCursor,
++        payload: *mut core::ffi::c_void,
++        predicate: Option<
++            unsafe extern "C" fn(
++                *mut core::ffi::c_void,
++                u32,
++                u32,
++                TSNode,
++                *const TSQueryCapture,
++                u32,
++            ) -> bool,
++        >,
++    );
++}
++
+ #[cfg(unix)]
+ #[cfg(feature = "std")]
+ unsafe extern "C" {
+diff --git lib/binding_rust/lib.rs lib/binding_rust/lib.rs
+index c4debea5..f3ec41b3 100644
+--- lib/binding_rust/lib.rs
++++ lib/binding_rust/lib.rs
+@@ -254,11 +254,14 @@ impl<'a> ParseOptions<'a> {
+ }
+ 
+ pub type QueryCapturePredicate<'a> = &'a mut dyn FnMut(usize, u32, Node<'_>) -> bool;
++pub type QueryCaptureMatchPredicate<'a> =
++    &'a mut dyn FnMut(usize, u32, Node<'_>, &[QueryCapture<'_>]) -> bool;
+ 
+ #[derive(Default)]
+ pub struct QueryCursorOptions<'a> {
+     pub progress_callback: Option<QueryProgressCallback<'a>>,
+     pub capture_predicate: Option<QueryCapturePredicate<'a>>,
++    pub capture_match_predicate: Option<QueryCaptureMatchPredicate<'a>>,
+ }
+ 
+ impl<'a> QueryCursorOptions<'a> {
+@@ -288,6 +291,18 @@ impl<'a> QueryCursorOptions<'a> {
+         self
+     }
+ 
++    /// Prune a candidate using its earlier captures as well as the current node.
++    /// The captures belong to this candidate, not other matches of the pattern.
++    /// The callback must reject only candidates no complete match could accept.
++    #[must_use]
++    pub fn capture_match_predicate<F: FnMut(usize, u32, Node<'_>, &[QueryCapture<'_>]) -> bool>(
++        mut self,
++        callback: &'a mut F,
++    ) -> Self {
++        self.capture_match_predicate = Some(callback);
++        self
++    }
++
+     /// Create a new `QueryCursorOptions` with a shorter lifetime, borrowing from this one.
+     ///
+     /// This is useful when you need to reuse query cursor options multiple times, e.g., calling
+@@ -299,6 +314,10 @@ impl<'a> QueryCursorOptions<'a> {
+                 Some(cb) => Some(*cb),
+                 None => None,
+             },
++            capture_match_predicate: match &mut self.capture_match_predicate {
++                Some(cb) => Some(*cb),
++                None => None,
++            },
+             progress_callback: match &mut self.progress_callback {
+                 Some(cb) => Some(*cb),
+                 None => None,
+@@ -310,6 +329,7 @@ impl<'a> QueryCursorOptions<'a> {
+ struct QueryCursorOptionsDrop<'options>(
+     *mut ffi::TSQueryCursorOptions,
+     *mut c_void,
++    *mut c_void,
+     PhantomData<QueryProgressCallback<'options>>,
+ );
+ 
+@@ -324,6 +344,9 @@ impl Drop for QueryCursorOptionsDrop<'_> {
+             if !self.1.is_null() {
+                 drop(Box::from_raw(self.1.cast::<QueryCapturePredicate>()));
+             }
++            if !self.2.is_null() {
++                drop(Box::from_raw(self.2.cast::<QueryCaptureMatchPredicate>()));
++            }
+             drop(Box::from_raw(self.0));
+         }
+     }
+@@ -3042,6 +3065,21 @@ impl Query {
+         capture: u32,
+         node: Node<'_>,
+         source: &[u8],
++    ) -> bool {
++        self.capture_satisfies_match_predicates(pattern, capture, node, &[], source)
++    }
++
++    /// Check necessary predicates using captures already bound by this state.
++    /// Cross-capture equality is safe to prune only when both captures occur
++    /// exactly once. Optional/repeated captures retain complete-match semantics.
++    #[must_use]
++    pub fn capture_satisfies_match_predicates(
++        &self,
++        pattern: usize,
++        capture: u32,
++        node: Node<'_>,
++        previous: &[QueryCapture<'_>],
++        source: &[u8],
+     ) -> bool {
+         if self.capture_quantifiers[pattern].get(capture as usize) != Some(&CaptureQuantifier::One)
+         {
+@@ -3053,6 +3091,21 @@ impl Query {
+         self.text_predicates[pattern]
+             .iter()
+             .all(|predicate| match predicate {
++                TextPredicateCapture::EqCapture(a, b, positive, true)
++                    if *a == capture || *b == capture =>
++                {
++                    let other = if *a == capture { *b } else { *a };
++                    if self.capture_quantifiers[pattern].get(other as usize)
++                        != Some(&CaptureQuantifier::One)
++                    {
++                        return true;
++                    }
++                    previous
++                        .iter()
++                        .find(|c| c.index == other)
++                        .and_then(|c| source.get(c.node.byte_range()))
++                        .is_none_or(|other_text| (text == other_text) == *positive)
++                }
+                 TextPredicateCapture::EqString(i, value, positive, true) if *i == capture => {
+                     (text == value.as_bytes()) == *positive
+                 }
+@@ -3244,6 +3297,15 @@ impl QueryCursor {
+         }
+     }
+ 
++    /// Stop unfinished work for a pattern once it exceeds a state limit.
++    /// Defaults to false. Completed matches stay valid; `pattern_exceeded`
++    /// remains true so batch callers can retry the pattern independently.
++    /// This setting persists across executions; disabled patterns do not.
++    #[doc(alias = "ts_query_cursor_set_stop_on_pattern_limit")]
++    pub fn set_stop_on_pattern_limit(&mut self, enabled: bool) {
++        unsafe { ffi::ts_query_cursor_set_stop_on_pattern_limit(self.ptr.as_ptr(), enabled) }
++    }
++
+     /// Get the current per-pattern-group state cap.
+     #[doc(alias = "ts_query_cursor_max_states_per_group")]
+     #[must_use]
+@@ -3349,24 +3411,49 @@ impl QueryCursor {
+                 callback(pattern as usize, capture, Node(node, PhantomData))
+             }
+         }
+-        let query_options =
+-            if options.progress_callback.is_some() || options.capture_predicate.is_some() {
+-                let has_progress = options.progress_callback.is_some();
+-                Some(QueryCursorOptionsDrop(
+-                    Box::into_raw(Box::new(ffi::TSQueryCursorOptions {
+-                        payload: options.progress_callback.map_or(ptr::null_mut(), |cb| {
+-                            Box::into_raw(Box::new(cb)).cast::<c_void>()
+-                        }),
+-                        progress_callback: if has_progress { Some(progress) } else { None },
+-                    })),
+-                    options.capture_predicate.map_or(ptr::null_mut(), |cb| {
++        unsafe extern "C" fn capture_match_predicate(
++            payload: *mut c_void,
++            pattern: u32,
++            capture: u32,
++            node: ffi::TSNode,
++            captures: *const ffi::TSQueryCapture,
++            count: u32,
++        ) -> bool {
++            unsafe {
++                let callback = &mut *payload.cast::<QueryCaptureMatchPredicate>();
++                let captures = if count == 0 {
++                    &[]
++                } else {
++                    slice::from_raw_parts(captures.cast::<QueryCapture<'_>>(), count as usize)
++                };
++                callback(pattern as usize, capture, Node(node, PhantomData), captures)
++            }
++        }
++        let query_options = if options.progress_callback.is_some()
++            || options.capture_predicate.is_some()
++            || options.capture_match_predicate.is_some()
++        {
++            let has_progress = options.progress_callback.is_some();
++            Some(QueryCursorOptionsDrop(
++                Box::into_raw(Box::new(ffi::TSQueryCursorOptions {
++                    payload: options.progress_callback.map_or(ptr::null_mut(), |cb| {
+                         Box::into_raw(Box::new(cb)).cast::<c_void>()
+                     }),
+-                    PhantomData,
+-                ))
+-            } else {
+-                None
+-            };
++                    progress_callback: if has_progress { Some(progress) } else { None },
++                })),
++                options.capture_predicate.map_or(ptr::null_mut(), |cb| {
++                    Box::into_raw(Box::new(cb)).cast::<c_void>()
++                }),
++                options
++                    .capture_match_predicate
++                    .map_or(ptr::null_mut(), |cb| {
++                        Box::into_raw(Box::new(cb)).cast::<c_void>()
++                    }),
++                PhantomData,
++            ))
++        } else {
++            None
++        };
+ 
+         let ptr = self.ptr.as_ptr();
+         unsafe {
+@@ -3386,6 +3473,16 @@ impl QueryCursor {
+                     Some(capture_predicate)
+                 },
+             );
++            let match_payload = query_options.as_ref().map_or(ptr::null_mut(), |q| q.2);
++            ffi::ts_query_cursor_set_capture_match_predicate(
++                ptr,
++                match_payload,
++                if match_payload.is_null() {
++                    None
++                } else {
++                    Some(capture_match_predicate)
++                },
++            );
+         }
+         QueryMatches {
+             ptr,
+@@ -3474,24 +3571,49 @@ impl QueryCursor {
+                 callback(pattern as usize, capture, Node(node, PhantomData))
+             }
+         }
+-        let query_options =
+-            if options.progress_callback.is_some() || options.capture_predicate.is_some() {
+-                let has_progress = options.progress_callback.is_some();
+-                Some(QueryCursorOptionsDrop(
+-                    Box::into_raw(Box::new(ffi::TSQueryCursorOptions {
+-                        payload: options.progress_callback.map_or(ptr::null_mut(), |cb| {
+-                            Box::into_raw(Box::new(cb)).cast::<c_void>()
+-                        }),
+-                        progress_callback: if has_progress { Some(progress) } else { None },
+-                    })),
+-                    options.capture_predicate.map_or(ptr::null_mut(), |cb| {
++        unsafe extern "C" fn capture_match_predicate(
++            payload: *mut c_void,
++            pattern: u32,
++            capture: u32,
++            node: ffi::TSNode,
++            captures: *const ffi::TSQueryCapture,
++            count: u32,
++        ) -> bool {
++            unsafe {
++                let callback = &mut *payload.cast::<QueryCaptureMatchPredicate>();
++                let captures = if count == 0 {
++                    &[]
++                } else {
++                    slice::from_raw_parts(captures.cast::<QueryCapture<'_>>(), count as usize)
++                };
++                callback(pattern as usize, capture, Node(node, PhantomData), captures)
++            }
++        }
++        let query_options = if options.progress_callback.is_some()
++            || options.capture_predicate.is_some()
++            || options.capture_match_predicate.is_some()
++        {
++            let has_progress = options.progress_callback.is_some();
++            Some(QueryCursorOptionsDrop(
++                Box::into_raw(Box::new(ffi::TSQueryCursorOptions {
++                    payload: options.progress_callback.map_or(ptr::null_mut(), |cb| {
+                         Box::into_raw(Box::new(cb)).cast::<c_void>()
+                     }),
+-                    PhantomData,
+-                ))
+-            } else {
+-                None
+-            };
++                    progress_callback: if has_progress { Some(progress) } else { None },
++                })),
++                options.capture_predicate.map_or(ptr::null_mut(), |cb| {
++                    Box::into_raw(Box::new(cb)).cast::<c_void>()
++                }),
++                options
++                    .capture_match_predicate
++                    .map_or(ptr::null_mut(), |cb| {
++                        Box::into_raw(Box::new(cb)).cast::<c_void>()
++                    }),
++                PhantomData,
++            ))
++        } else {
++            None
++        };
+ 
+         let ptr = self.ptr.as_ptr();
+         unsafe {
+@@ -3511,6 +3633,16 @@ impl QueryCursor {
+                     Some(capture_predicate)
+                 },
+             );
++            let match_payload = query_options.as_ref().map_or(ptr::null_mut(), |q| q.2);
++            ffi::ts_query_cursor_set_capture_match_predicate(
++                ptr,
++                match_payload,
++                if match_payload.is_null() {
++                    None
++                } else {
++                    Some(capture_match_predicate)
++                },
++            );
+         }
+         QueryCaptures {
+             ptr,
+@@ -3863,6 +3995,16 @@ impl<T: TextProvider<I>, I: AsRef<[u8]>> StreamingIteratorMut for QueryCaptures<
+ }
+ 
+ impl<T: TextProvider<I>, I: AsRef<[u8]>> QueryMatches<'_, '_, '_, T, I> {
++    /// Stop a pattern for the rest of this execution, discarding its pending
++    /// matches. Other patterns and the shared query are unaffected. Executing
++    /// the cursor again re-enables every pattern.
++    #[doc(alias = "ts_query_cursor_disable_pattern")]
++    pub fn disable_pattern(&mut self, pattern_index: usize) {
++        if let Ok(index) = u32::try_from(pattern_index) {
++            unsafe { ffi::ts_query_cursor_disable_pattern(self.ptr, index) };
++        }
++    }
++
+     #[doc(alias = "ts_query_cursor_set_byte_range")]
+     pub fn set_byte_range(&mut self, range: ops::Range<usize>) {
+         unsafe {
+diff --git lib/include/tree_sitter/api.h lib/include/tree_sitter/api.h
+index 9ffc803a..c8f0516a 100644
+--- lib/include/tree_sitter/api.h
++++ lib/include/tree_sitter/api.h
+@@ -1115,6 +1115,12 @@ void ts_query_cursor_exec_with_options(
+ typedef bool (*TSQueryCapturePredicate)(void *payload, uint32_t pattern_index, uint32_t capture_id, TSNode node);
+ void ts_query_cursor_set_capture_predicate(TSQueryCursor *self, void *payload, TSQueryCapturePredicate predicate);
+ 
++/** Like the node-only capture predicate, with this candidate state's earlier
++ * captures. The borrowed capture array is valid only during the callback. */
++typedef bool (*TSQueryCaptureMatchPredicate)(void *payload, uint32_t pattern_index, uint32_t capture_id, TSNode node, const TSQueryCapture *captures, uint32_t capture_count);
++void ts_query_cursor_set_capture_match_predicate(TSQueryCursor *self, void *payload, TSQueryCaptureMatchPredicate predicate);
++
++
+ /**
+  * Manage the maximum number of in-progress matches allowed by this query
+  * cursor.
+@@ -1146,8 +1152,19 @@ uint32_t ts_query_cursor_max_states_per_group(const TSQueryCursor *self);
+  * many patterns in one cursor keep the complete ones and re-run the rest.
+  */
+ bool ts_query_cursor_pattern_exceeded(const TSQueryCursor *self, uint32_t pattern_index);
++
++/** Stop one pattern in this cursor's current execution without mutating the
++ * shared query. Pending matches of that pattern are discarded. A subsequent
++ * call to ts_query_cursor_exec enables all patterns again. */
++void ts_query_cursor_disable_pattern(TSQueryCursor *self, uint32_t pattern_index);
+ void ts_query_cursor_set_max_states_per_group(TSQueryCursor *self, uint32_t limit);
+ 
++/** Stop unfinished work for a pattern once any of its states is abandoned.
++ * Defaults to false. Completed matches remain valid and the pattern's exceeded
++ * flag stays set, allowing a batch caller to retry it independently. The option
++ * persists across executions; disabled patterns reset on each execution. */
++void ts_query_cursor_set_stop_on_pattern_limit(TSQueryCursor *self, bool enabled);
++
+ /**
+  * Set the range of bytes in which the query will be executed.
+  *
+diff --git lib/src/query.c lib/src/query.c
+index d3d26544..57f0e2c8 100644
+--- lib/src/query.c
++++ lib/src/query.c
+@@ -362,24 +362,34 @@ struct TSQueryCursor {
+   uint32_t max_start_depth;
+   TSRange included_range;
+   TSRange containing_range;
++  TSRange root_range;
++  bool included_covers_root;
++  bool containing_covers_root;
+   uint32_t next_state_id;
+   uint32_t next_finished_state_id;
+   const TSQueryCursorOptions *query_options;
+   void *capture_payload;
+   TSQueryCapturePredicate capture_predicate;
++  void *capture_match_payload;
++  TSQueryCaptureMatchPredicate capture_match_predicate;
+   TSQueryCursorState query_state;
+   unsigned work_count;
+   bool on_visible_node;
+   bool ascending;
+   bool halted;
+   bool did_exceed_match_limit;
++  bool stop_on_pattern_limit;
++  bool needs_pattern_prune;
+   uint32_t max_states_per_group;
+   // One flag per pattern: set when a state of that pattern was abandoned, so a
+   // caller batching many patterns in one cursor can tell which results are
+   // partial and re-run only those.
+   Array(uint8_t) exceeded_patterns;
++  Array(uint8_t) disabled_patterns;
+ };
+ 
++static inline void ts_query_cursor__refresh_range_bounds(TSQueryCursor *self);
++
+ static const TSQueryError PARENT_DONE = -1;
+ static const uint16_t PATTERN_DONE_MARKER = UINT16_MAX;
+ static const uint16_t NONE = UINT16_MAX;
+@@ -3533,6 +3543,7 @@ TSQueryCursor *ts_query_cursor_new(void) {
+     .did_exceed_match_limit = false,
+     .max_states_per_group = DEFAULT_MAX_STATES_PER_GROUP,
+     .exceeded_patterns = array_new(),
++    .disabled_patterns = array_new(),
+     .ascending = false,
+     .halted = false,
+     .states = array_new(),
+@@ -3564,6 +3575,7 @@ void ts_query_cursor_delete(TSQueryCursor *self) {
+   ts_tree_cursor_delete(&self->cursor);
+   capture_list_pool_delete(&self->capture_list_pool);
+   array_delete(&self->exceeded_patterns);
++  array_delete(&self->disabled_patterns);
+   ts_free(self);
+ }
+ 
+@@ -3577,6 +3589,27 @@ bool ts_query_cursor_pattern_exceeded(const TSQueryCursor *self, uint32_t patter
+     *array_get(&self->exceeded_patterns, pattern_index);
+ }
+ 
++void ts_query_cursor_disable_pattern(TSQueryCursor *self, uint32_t pattern_index) {
++  if (!self->query || pattern_index >= self->query->patterns.size) return;
++  while (self->disabled_patterns.size < self->query->patterns.size) {
++    array_push(&self->disabled_patterns, 0);
++  }
++  *array_get(&self->disabled_patterns, pattern_index) = 1;
++  QueryStateList *lists[] = {&self->states, &self->finished_states};
++  for (unsigned l = 0; l < 2; l++) {
++    QueryStateList *states = lists[l];
++    for (uint32_t i = states->size; i > 0; i--) {
++      QueryState *state = array_get(states, i - 1);
++      if (state->pattern_index == pattern_index) {
++        capture_list_pool_release(&self->capture_list_pool, state->capture_list_id);
++        array_erase(states, i - 1);
++      }
++    }
++  }
++  // The next read rebuilds the finished-state heap after these removals.
++  self->finished_states_heap_size = 0;
++}
++
+ static void ts_query_cursor__mark_pattern_exceeded(TSQueryCursor *self, uint32_t pattern_index) {
+   self->did_exceed_match_limit = true;
+   if (!self->query) return;
+@@ -3586,6 +3619,19 @@ static void ts_query_cursor__mark_pattern_exceeded(TSQueryCursor *self, uint32_t
+     array_push(&self->exceeded_patterns, 0);
+   }
+   *array_get(&self->exceeded_patterns, pattern_index) = 1;
++  if (self->stop_on_pattern_limit) {
++    while (self->disabled_patterns.size < count) {
++      array_push(&self->disabled_patterns, 0);
++    }
++    *array_get(&self->disabled_patterns, pattern_index) = 1;
++    // Do not erase states while callers still hold pointers into the array.
++    // The next advance boundary releases them before processing another node.
++    self->needs_pattern_prune = true;
++  }
++}
++
++void ts_query_cursor_set_stop_on_pattern_limit(TSQueryCursor *self, bool enabled) {
++  self->stop_on_pattern_limit = enabled;
+ }
+ 
+ uint32_t ts_query_cursor_match_limit(const TSQueryCursor *self) {
+@@ -3645,6 +3691,13 @@ void ts_query_cursor_exec(
+   array_clear(&self->finished_states);
+   self->finished_states_heap_size = 0;
+   ts_tree_cursor_reset(&self->cursor, node);
++  self->root_range = (TSRange) {
++    .start_point = ts_node_start_point(node),
++    .end_point = ts_node_end_point(node),
++    .start_byte = ts_node_start_byte(node),
++    .end_byte = ts_node_end_byte(node),
++  };
++  ts_query_cursor__refresh_range_bounds(self);
+   capture_list_pool_reset(&self->capture_list_pool);
+   self->on_visible_node = true;
+   self->next_state_id = 0;
+@@ -3655,10 +3708,14 @@ void ts_query_cursor_exec(
+   self->query = query;
+   self->did_exceed_match_limit = false;
+   array_clear(&self->exceeded_patterns);
++  array_clear(&self->disabled_patterns);
++  self->needs_pattern_prune = false;
+   self->work_count = 0;
+   self->query_options = NULL;
+   self->capture_payload = NULL;
+   self->capture_predicate = NULL;
++  self->capture_match_payload = NULL;
++  self->capture_match_predicate = NULL;
+   self->query_state = (TSQueryCursorState) {0};
+ }
+ 
+@@ -3684,6 +3741,14 @@ void ts_query_cursor_set_capture_predicate(
+   self->capture_predicate = predicate;
+ }
+ 
++void ts_query_cursor_set_capture_match_predicate(
++  TSQueryCursor *self, void *payload, TSQueryCaptureMatchPredicate predicate
++) {
++  self->capture_match_payload = payload;
++  self->capture_match_predicate = predicate;
++}
++
++
+ bool ts_query_cursor_set_byte_range(
+   TSQueryCursor *self,
+   uint32_t start_byte,
+@@ -3697,6 +3762,7 @@ bool ts_query_cursor_set_byte_range(
+   }
+   self->included_range.start_byte = start_byte;
+   self->included_range.end_byte = end_byte;
++  ts_query_cursor__refresh_range_bounds(self);
+   return true;
+ }
+ 
+@@ -3713,6 +3779,7 @@ bool ts_query_cursor_set_point_range(
+   }
+   self->included_range.start_point = start_point;
+   self->included_range.end_point = end_point;
++  ts_query_cursor__refresh_range_bounds(self);
+   return true;
+ }
+ 
+@@ -3729,6 +3796,7 @@ bool ts_query_cursor_set_containing_byte_range(
+   }
+   self->containing_range.start_byte = start_byte;
+   self->containing_range.end_byte = end_byte;
++  ts_query_cursor__refresh_range_bounds(self);
+   return true;
+ }
+ 
+@@ -3745,6 +3813,7 @@ bool ts_query_cursor_set_containing_point_range(
+   }
+   self->containing_range.start_point = start_point;
+   self->containing_range.end_point = end_point;
++  ts_query_cursor__refresh_range_bounds(self);
+   return true;
+ }
+ 
+@@ -3793,7 +3862,7 @@ static bool ts_query_cursor__first_in_progress_capture(
+       // A caller's capture predicate can reject a later step even when the
+       // structural query considers it guaranteed. Wait for a complete match.
+       bool guaranteed = step->root_pattern_guaranteed &&
+-        !self->capture_predicate;
++        !self->capture_predicate && !self->capture_match_predicate;
+       if (is_definite) {
+         // We're being a bit conservative here by asserting that the following step
+         // is not immediate, because this capture might end up being discarded if the
+@@ -3929,6 +3998,8 @@ static void ts_query_cursor__add_state(
+   TSQueryCursor *self,
+   const PatternEntry *pattern
+ ) {
++  if (pattern->pattern_index < self->disabled_patterns.size &&
++      *array_get(&self->disabled_patterns, pattern->pattern_index)) return;
+   QueryStep *step = array_get(&self->query->steps, pattern->step_index);
+   uint32_t start_depth = self->depth - step->depth;
+ 
+@@ -4173,6 +4244,25 @@ bool range_within(const TSRange *a, const TSRange *b) {
+   );
+ }
+ 
++// Keep these in sync even when a caller changes ranges while iterating or
++// from a progress callback. Computing them once avoids repeating whole-root
++// bound checks for every visited node or returned capture.
++static inline void ts_query_cursor__refresh_range_bounds(TSQueryCursor *self) {
++  self->included_covers_root = range_within(&self->root_range, &self->included_range);
++  self->containing_covers_root = range_within(&self->root_range, &self->containing_range);
++}
++
++// `range` contains the execution root, and `node` is inside that root.
++// Only the exclusive upper bounds can reject a descendant: in particular a
++// zero-width node at the end of the root must still be excluded when that end
++// coincides with the requested range's end.
++static inline bool range_intersects_descendant(TSNode node, const TSRange *root, const TSRange *range) {
++  return (
++    (root->end_byte < range->end_byte || ts_node_start_byte(node) < range->end_byte) &&
++    (point_lt(root->end_point, range->end_point) || point_lt(ts_node_start_point(node), range->end_point))
++  );
++}
++
+ // Walk the tree, processing patterns until at least one pattern finishes,
+ // If one or more patterns finish, return `true` and store their states in the
+ // `finished_states` array. Multiple patterns can finish on the same node. If
+@@ -4183,6 +4273,21 @@ static inline bool ts_query_cursor__advance(
+ ) {
+   bool did_match = false;
+   for (;;) {
++    if (self->needs_pattern_prune) {
++      uint32_t kept = 0;
++      for (uint32_t i = 0; i < self->states.size; i++) {
++        QueryState *state = array_get(&self->states, i);
++        if (state->pattern_index < self->disabled_patterns.size &&
++            *array_get(&self->disabled_patterns, state->pattern_index)) {
++          capture_list_pool_release(&self->capture_list_pool, state->capture_list_id);
++        } else {
++          *array_get(&self->states, kept) = *state;
++          kept++;
++        }
++      }
++      self->states.size = kept;
++      self->needs_pattern_prune = false;
++    }
+     if (self->halted) {
+       while (self->states.size > 0) {
+         QueryState state = array_pop(&self->states);
+@@ -4294,29 +4399,56 @@ static inline bool ts_query_cursor__advance(
+       TSNode node = ts_tree_cursor_current_node(&self->cursor);
+       TSNode parent_node = ts_tree_cursor_parent_node(&self->cursor);
+ 
+-      bool parent_intersects_range =
+-        ts_node_is_null(parent_node) ||
+-        range_intersects(&(TSRange) {
+-          .start_point = ts_node_start_point(parent_node),
+-          .end_point = ts_node_end_point(parent_node),
+-          .start_byte = ts_node_start_byte(parent_node),
+-          .end_byte = ts_node_end_byte(parent_node),
+-        }, &self->included_range);
+-      TSRange node_range = (TSRange) {
+-        .start_point = ts_node_start_point(node),
+-        .end_point = ts_node_end_point(node),
+-        .start_byte = ts_node_start_byte(node),
+-        .end_byte = ts_node_end_byte(node),
+-      };
+-      bool node_intersects_range =
+-        parent_intersects_range && range_intersects(&node_range, &self->included_range);
+-      bool node_intersects_containing_range =
+-        range_intersects(&node_range, &self->containing_range);
+-      bool node_within_containing_range =
+-        range_within(&node_range, &self->containing_range);
++      bool parent_intersects_range;
++      bool node_intersects_range;
++      bool node_intersects_containing_range;
++      bool node_within_containing_range;
++      TSRange node_range;
++      if (!self->included_covers_root || !self->containing_covers_root) {
++        node_range = (TSRange) {
++          .start_point = ts_node_start_point(node),
++          .end_point = ts_node_end_point(node),
++          .start_byte = ts_node_start_byte(node),
++          .end_byte = ts_node_end_byte(node),
++        };
++      }
++      if (self->included_covers_root) {
++        parent_intersects_range = ts_node_is_null(parent_node) ||
++          range_intersects_descendant(parent_node, &self->root_range, &self->included_range);
++        node_intersects_range = parent_intersects_range &&
++          range_intersects_descendant(node, &self->root_range, &self->included_range);
++      } else {
++        parent_intersects_range = ts_node_is_null(parent_node) ||
++          range_intersects(&(TSRange) {
++            .start_point = ts_node_start_point(parent_node),
++            .end_point = ts_node_end_point(parent_node),
++            .start_byte = ts_node_start_byte(parent_node),
++            .end_byte = ts_node_end_byte(parent_node),
++          }, &self->included_range);
++        node_intersects_range = parent_intersects_range &&
++          range_intersects(&node_range, &self->included_range);
++      }
++      if (self->containing_covers_root) {
++        node_intersects_containing_range =
++          range_intersects_descendant(node, &self->root_range, &self->containing_range);
++        node_within_containing_range = true;
++      } else {
++        node_intersects_containing_range = range_intersects(&node_range, &self->containing_range);
++        node_within_containing_range = range_within(&node_range, &self->containing_range);
++      }
+ 
+       if (node_within_containing_range && self->on_visible_node) {
+         TSSymbol symbol = ts_node_symbol(node);
++        unsigned symbol_pattern_index = 0;
++        const bool has_symbol_patterns = ts_query__pattern_map_search(
++          self->query, symbol, &symbol_pattern_index
++        );
++        // No active match can advance here and no pattern can start here.
++        // Keep traversing children, but avoid computing fields, supertypes and
++        // sibling status for a node that the query cannot consume.
++        if (!self->states.size && !self->query->wildcard_root_pattern_count && !has_symbol_patterns) {
++          goto descend;
++        }
+         bool is_named = ts_node_is_named(node);
+         bool is_missing = ts_node_is_missing(node);
+         bool has_later_siblings;
+@@ -4372,8 +4504,8 @@ static inline bool ts_query_cursor__advance(
+         }
+ 
+         // Add new states for any patterns whose root node matches this node.
+-        unsigned i;
+-        if (ts_query__pattern_map_search(self->query, symbol, &i)) {
++        unsigned i = symbol_pattern_index;
++        if (has_symbol_patterns) {
+           PatternEntry *pattern = array_get(&self->query->pattern_map, i);
+ 
+           QueryStep *step = array_get(&self->query->steps, pattern->step_index);
+@@ -4471,12 +4603,18 @@ static inline bool ts_query_cursor__advance(
+           // copying that state: the sibling alternative is all that would
+           // survive rejection anyway. The ordinary immediate/last-child
+           // rules above still decide whether a later sibling is admissible.
+-          if (node_does_match && self->capture_predicate) {
++          if (node_does_match && (self->capture_predicate || self->capture_match_predicate)) {
++            const CaptureList *captures = self->capture_match_predicate
++              ? capture_list_pool_get(&self->capture_list_pool, state->capture_list_id)
++              : NULL;
+             for (unsigned k = 0; k < MAX_STEP_CAPTURE_COUNT && step->capture_ids[k] != NONE; k++) {
+-              if (!self->capture_predicate(
+-                self->capture_payload, state->pattern_index,
+-                step->capture_ids[k], node
+-              )) {
++              if ((self->capture_predicate && !self->capture_predicate(
++                    self->capture_payload, state->pattern_index,
++                    step->capture_ids[k], node
++                  )) || (self->capture_match_predicate && !self->capture_match_predicate(
++                    self->capture_match_payload, state->pattern_index,
++                    step->capture_ids[k], node, captures->contents, captures->size
++                  ))) {
+                 node_does_match = false;
+                 break;
+               }
+@@ -4824,6 +4962,7 @@ static inline bool ts_query_cursor__advance(
+         }
+       }
+ 
++    descend:
+       if (node_intersects_containing_range && ts_query_cursor__should_descend(self, node_intersects_range)) {
+         switch (ts_tree_cursor_goto_first_child_internal(&self->cursor)) {
+           case TreeCursorStepVisible:
