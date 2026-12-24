@@ -12,8 +12,6 @@ mod util;
 extern crate alloc;
 #[cfg(not(feature = "std"))]
 use alloc::{boxed::Box, format, string::String, string::ToString, sync::Arc, vec::Vec};
-#[cfg(feature = "std")]
-use std::sync::Arc;
 use core::{
     ffi::{CStr, c_char, c_void},
     fmt::{self, Write},
@@ -31,6 +29,8 @@ use std::error;
 use std::os::fd::AsRawFd;
 #[cfg(all(windows, feature = "std"))]
 use std::os::windows::io::AsRawHandle;
+#[cfg(feature = "std")]
+use std::sync::Arc;
 
 pub use streaming_iterator::{StreamingIterator, StreamingIteratorMut};
 use tree_sitter_language::LanguageFn;
@@ -542,6 +542,75 @@ pub enum QueryErrorKind {
     Language,
 }
 
+/// A compiled `#match?` pattern.
+type MatchRegex = regex_automata::meta::Regex;
+
+/// Compile a `#match?` pattern: Unicode classes, searched over arbitrary
+/// bytes, as `regex::bytes::Regex::new` reads it.
+///
+/// A predicate only asks whether its regex matches, so the engines that exist
+/// to report capture groups are left out. The one-pass DFA alone is up to
+/// 800 KB a pattern, and a set of queries names thousands of patterns.
+fn compile_match_regex(pattern: &str) -> Option<MatchRegex> {
+    MatchRegex::builder()
+        .syntax(regex_automata::util::syntax::Config::new().utf8(false))
+        .configure(
+            MatchRegex::config()
+                .utf8_empty(false)
+                .onepass(false)
+                .dfa(false)
+                .nfa_size_limit(Some(10 * (1 << 20))),
+        )
+        .build(pattern)
+        .ok()
+}
+
+/// The compiled form of a `#match?` pattern, shared by every live query that
+/// names it.
+///
+/// A compiled regex is tens of kilobytes, and one pattern is compiled many
+/// times over: by each query that repeats it (`^https?://`), and again by a
+/// combined query built from queries already compiled alone. Entries are weak,
+/// so dropping the last query that uses a regex frees it.
+#[cfg(feature = "std")]
+fn shared_regex(pattern: &str) -> Option<Arc<MatchRegex>> {
+    use std::{
+        collections::HashMap,
+        sync::{Mutex, PoisonError, Weak},
+    };
+    static SHARED: Mutex<Option<HashMap<Box<str>, Weak<MatchRegex>>>> = Mutex::new(None);
+    let lock = || SHARED.lock().unwrap_or_else(PoisonError::into_inner);
+
+    let held = lock()
+        .as_ref()
+        .and_then(|shared| shared.get(pattern))
+        .and_then(Weak::upgrade);
+    if held.is_some() {
+        return held;
+    }
+    // Compiled outside the lock: queries are built on many threads at once.
+    let compiled = Arc::new(compile_match_regex(pattern)?);
+    let mut guard = lock();
+    let shared = guard.get_or_insert_with(HashMap::new);
+    if let Some(raced) = shared.get(pattern).and_then(Weak::upgrade) {
+        return Some(raced);
+    }
+    // Dead entries are swept as the table doubles, so it tracks live regexes.
+    if shared.len() == shared.capacity() {
+        shared.retain(|_, regex| regex.strong_count() > 0);
+    }
+    shared.insert(pattern.into(), Arc::downgrade(&compiled));
+    drop(guard);
+    Some(compiled)
+}
+
+/// Without `std` there is no lock to share a table under: each query compiles
+/// its own.
+#[cfg(not(feature = "std"))]
+fn shared_regex(pattern: &str) -> Option<Arc<MatchRegex>> {
+    compile_match_regex(pattern).map(Arc::new)
+}
+
 #[derive(Debug, Clone)]
 /// The first item is the capture index
 /// The next is capture specific, depending on what item is expected
@@ -551,7 +620,7 @@ pub enum QueryErrorKind {
 enum TextPredicateCapture {
     EqString(u32, Box<str>, bool, bool),
     EqCapture(u32, u32, bool, bool),
-    MatchString(u32, regex::bytes::Regex, bool, bool),
+    MatchString(u32, Arc<MatchRegex>, bool, bool),
     AnyString(u32, Box<[Box<str>]>, bool),
 }
 
@@ -2761,7 +2830,7 @@ impl Query {
         // Each distinct `#match?` regex, compiled once: predicate strings are
         // interned, and a combined query repeats the same regex across many
         // patterns. A cloned `Regex` shares its compiled program.
-        let mut regexes: Vec<Option<regex::bytes::Regex>> = vec![None; string_count as usize];
+        let mut regexes: Vec<Option<Arc<MatchRegex>>> = vec![None; string_count as usize];
 
         // Build a vector of predicates for each pattern.
         for i in 0..pattern_count {
@@ -2901,7 +2970,7 @@ impl Query {
                         let compiled = match &regexes[p[2].value_id as usize] {
                             Some(compiled) => compiled.clone(),
                             None => {
-                                let compiled = regex::bytes::Regex::new(regex).map_err(|_| {
+                                let compiled = shared_regex(regex).ok_or_else(|| {
                                     predicate_error(row, format!("Invalid regex '{regex}'"))
                                 })?;
                                 regexes[p[2].value_id as usize] = Some(compiled.clone());

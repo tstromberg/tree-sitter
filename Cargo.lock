@@ -1757,7 +1757,7 @@ dependencies = [
  "bindgen",
  "cc",
  "js-sys",
- "regex",
+ "regex-automata",
  "streaming-iterator",
  "tree-sitter-language",
  "wasm-bindgen",

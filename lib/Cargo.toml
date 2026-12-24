@@ -45,11 +45,21 @@ js-loader = [
   "dep:wasm-bindgen-futures",
   "dep:wasmparser",
 ]
-std = [ "regex/std", "regex/perf" ]
+std = [
+  "regex-automata/std",
+  "regex-automata/hybrid",
+  "regex-automata/nfa-backtrack",
+  "regex-automata/perf",
+]
 wasm = [ "std", "wasmtime-c-api" ]
 
 [dependencies]
-regex = { default-features = false, features = [ "unicode" ], version = "1.12.3" }
+regex-automata = { default-features = false, features = [
+  "meta",
+  "nfa-pikevm",
+  "syntax",
+  "unicode",
+], version = "0.4.14" }
 streaming-iterator = "0.1.9"
 tree-sitter-language.workspace = true
 
